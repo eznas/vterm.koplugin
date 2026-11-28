@@ -732,6 +732,16 @@ function VTermView:_wrapImeFunc()
     local ime_add = w.func
     w.func = function(ib, char, orig_char)
         ib._vt_pre_pos = ib.charpos -- 按键前光标(行中插入判定用)
+        -- preedit 快照: 提交瞬间 separate 会清 IME 码, 而屏幕上的码必须
+        -- 保持到远端回显覆盖(见 _vtHoldPreedit) —— 在 ime_add 清码**之前**
+        -- 抓当前码, 提交置 hold 时用它让 paintTo 继续画码(bb 任何来源的
+        -- 重绘都不闪"回删")。
+        do
+            local IME = package.loaded["ui/data/keyboardlayouts/generic_ime"]
+            local live = IME and IME._live
+            ib._vt_pe_code_key = (live and not live.v_text
+                and ((live._literal or "") .. (live.imebar_code or ""))) or ""
+        end
         local before_len = #ib.charlist
         ime_add(ib, char, orig_char)
         ib:_vtKeyEventEnd(char, before_len)
@@ -852,9 +862,46 @@ function VTermView:_vtKeyEventEnd(char, before_len)
     for _, ch in ipairs(util.splitToChars(tail)) do
         self:_ctrlWrite(ch)
     end
+    -- preedit 无缝提交(2026-11-28 用户报 SSH 会话「nihao 回删再上屏」):
+    -- 提交后暂不清光标行的 preedit 标脏 —— 拼音码继续显示, 等远端回显的
+    -- damage 到达(同一次刷新里码被「你好」覆盖 = 无缝替换)。清码与回显
+    -- 分两次刷 = 视觉回删, SSH 延迟波动决定合并与否(字节流取证: 异常
+    -- 两次零 PTY 字节, 被删的是本地画的 preedit)。0.5s 超时兜底(远端不
+    -- 回显/断线时不无限残影)。仅提交含汉字时启用, 回车换行直接刷。
+    if self._vt_imebar_active and tail:find("\r", 1, true) == nil
+        and tail:find("\n", 1, true) == nil and tail:match("[\228-\233]") then
+        self:_vtHoldPreedit()
+    end
     -- 提交即刷条带: 净零提交(无候选预览可删)时本事件无缓冲改动, 不补刷则
     -- 条带残留上一帧的组词草稿(选中字已发送却仍显示)
     self:refreshInputBar()
+end
+
+-- 保持 preedit 显示直到远端回显覆盖它(见 _vtKeyEventEnd 提交段注释)。
+-- 记录当前光标行屏幕 y; queueDirty 收到覆盖该行的标脏(回显 damage)即解除;
+-- 0.5s 超时兜底强制清。
+local function holdlog(view, msg)
+    local f = io.open("/mnt/us/koreader/plugins/vterm.koplugin/hold_probe.log", "a")
+    if f then f:write(msg .. string.char(10)) f:close() end
+end
+function VTermView:_vtHoldPreedit()
+    if not (self._vt_imebar_active and self.screen and self.vt_lib and self.vt) then return end
+    local state = self.vt_lib.vterm_obtain_state(self.vt)
+    if not state or not self.dimen then return end
+    local p = ffi.new("VTermPos")
+    self.vt_lib.vterm_state_get_cursorpos(state, p)
+    if p.row < 0 or p.row >= self.rows then return end
+    self._vt_pe_hold = self.dimen.y + (self._inner_off or 0) + p.row * self.cell_h
+    self._vt_pe_snap = self._vt_pe_code_key -- 提交前码快照(paintTo hold 期间续画)
+    holdlog(self, "HOLD set y=" .. tostring(self._vt_pe_hold) .. " snap=" .. tostring(self._vt_pe_snap))
+    UIManager:scheduleIn(0.5, function()
+        if self._vt_pe_hold and self.dimen then
+            self._vt_pe_hold = nil
+            self._vt_pe_snap = nil -- 兜底强清: 快照一并作废
+            holdlog(self, "HOLD timeout-force")
+            self:refreshInputBar()
+        end
+    end)
 end
 
 -- 触摸选字补提交: 键盘选字经 addChars.func → _vtKeyEventEnd 自动收口发 PTY,
@@ -889,6 +936,11 @@ function VTermView:_vtCommitDraft()
     for _, ch in ipairs(util.splitToChars(tail)) do
         self:_ctrlWrite(ch)
     end
+    -- 触摸选字提交同样保持 preedit 无缝(与 _vtKeyEventEnd 提交段同理由)
+    if self._vt_imebar_active and tail:find("\r", 1, true) == nil
+        and tail:find("\n", 1, true) == nil and tail:match("[\228-\233]") then
+        self:_vtHoldPreedit()
+    end
     self:refreshInputBar()
 end
 
@@ -921,12 +973,17 @@ function VTermView:refreshInputBar()
             local p = ffi.new("VTermPos")
             self.vt_lib.vterm_state_get_cursorpos(state, p)
             if p.row >= 0 and p.row < self.rows then
-                self:queueDirty(Geom:new{
-                    x = self.dimen.x + off,
-                    y = self.dimen.y + off + p.row * self.cell_h,
-                    w = self.cols * self.cell_w,
-                    h = self.cell_h,
-                })
+                -- preedit 无缝提交: hold 激活时跳过本次清码标脏(见
+                -- _vtKeyEventEnd 提交段注释) —— 码保持显示直到回显覆盖它
+                local row_y = self.dimen.y + off + p.row * self.cell_h
+                if self._vt_pe_hold ~= row_y then
+                    self:queueDirty(Geom:new{
+                        x = self.dimen.x + off,
+                        y = row_y,
+                        w = self.cols * self.cell_w,
+                        h = self.cell_h,
+                    })
+                end
             end
         end
     end
@@ -1731,6 +1788,14 @@ function VTermView:_vtFlush()
 end
 
 function VTermView:queueDirty(region)
+    -- 回显 damage 到达 = 该行将被本次重绘覆盖 → 解除 preedit 保持
+    -- (提交后码与回显字在同一行, 合并成一次无缝刷新)
+    if self._vt_pe_hold and region.y + region.h > self._vt_pe_hold
+        and region.y <= self._vt_pe_hold + (self.cell_h or 0) then
+        self._vt_pe_hold = nil
+        self._vt_pe_snap = nil -- 回显覆盖该行: 码已被汉字替换, 快照作废
+        holdlog(self, "HOLD clear-by-damage y=" .. tostring(region.y) .. " h=" .. tostring(region.h) .. " w=" .. tostring(region.w))
+    end
     if self._vt_dirty then
         local d = self._vt_dirty
         local x2 = math.max(d.x + d.w, region.x + region.w)
@@ -1906,6 +1971,12 @@ function VTermView:paintTo(bb, x, y)
                 local lit = (live and not live.v_text and live._literal) or ""
                 local code = (live and not live.v_text and live.imebar_code) or nil
                 local pe = lit .. (code or "")
+                -- preedit 无缝提交: hold 期间码已被 separate 清空, 但屏幕必须
+                -- 继续显示提交前的码(bb 任何来源重绘都不闪"回删"), 直到远端
+                -- 回显覆盖(hold 解除同帧, 码被"你好"替换)
+                if pe == "" and self._vt_pe_hold and self._vt_pe_snap then
+                    pe = self._vt_pe_snap
+                end
                 -- 防失控截尾: preedit 超出半屏宽就不画(宽字符布局残留的超长串
                 -- 曾把 invertRect 光标块推出网格 onto 键盘区成灰方块)
                 if #pe > 40 then pe = pe:sub(-40) end

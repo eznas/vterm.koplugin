@@ -71,7 +71,11 @@ local function dbg(fmt, ...)
     if not DEBUG_ECHO then return end
     local f = io.open(ECHO_LOG, echo_log_started and "a" or "w")
     if f then
-        f:write(string.format(fmt, ...), "\n")
+        -- 毫秒时间戳: 回删取证需要 WX/RX 到达间隔(判分批回显 vs 超时兜底)
+        local ok_t, time = pcall(require, "ui/time")
+        local us = ok_t and time and time.realtime and time.realtime() or 0
+        f:write(string.format("[%s.%03d] ", os.date("%H:%M:%S"),
+            math.floor(us / 1000) % 1000), string.format(fmt, ...), "\n")
         f:close()
         echo_log_started = true
     end
@@ -273,6 +277,8 @@ function PTY:read()
     if n > 0 then
         local raw = (self.read_carry or "") .. ffi.string(self.buffer, n)
         self.read_carry = ""
+        -- 排障: SSH 会话(is_local=false)原无 R 日志, "回删再上屏"取证需要双向流
+        dbg("RX %q local=%s", raw, tostring(self.is_local))
         -- 鼠标上报模式跟踪: 应用(vim mouse=a 等)用 DECSET ?1000/1002(+1006 SGR)
         -- 开关鼠标事件。libvterm 不暴露该状态 → 直接扫输出流(末尾留跨块拼接
         -- 余量防序列被切半)。vterm_view 据此把触摸翻译成 SGR 鼠标序列。
@@ -472,6 +478,8 @@ end
 
 function PTY:write(data)
     if self.master_fd < 0 or not data or #data == 0 then return end
+    -- 排障: SSH 会话原无 W 日志, 无条件记录每次写入(含 data 与会话类型)
+    dbg("WX %q local=%s", data, tostring(self.is_local))
     -- bash 重设 termios 会清 IUTF8, 写入前补挂(退格整字擦除的前提)
     self:ensureUtf8()
     if self.is_local and self.native_shell then

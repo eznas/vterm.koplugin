@@ -145,19 +145,24 @@ function VTermView:init()
     -- 很远并白吃一整行); 上沿一条细线紧贴网格末行。
     -- 字体统一: 拼音辣条(imebar)在场时, 条带改用它的 "cfont" 与它算出的墨高,
     -- 与辣条自身条带完全一致(用户要求"字体统一/完全用拼音辣条取代内置字条")。
-    -- 字号与 imebar 同 key 同公式(跨插件复制, 改一处须同步另一处): 用户设置
-    -- imebar_font_size(18..64, 菜单可调)优先, 无值则自适应(短边>600 放大、上限
-    -- 64) —— 两边同字号同度量, 字条高度才真正统一(此前 cfont 24 vs 辣条自适应
-    -- 放大导致 219 真机两侧高度不一致)。
+    -- 字号直接问辣条 getFontSize()(用户设置 + 自适应默认它已算好), 不再跨插件
+    -- 复制公式 —— 以前两边靠注释互相提醒同步, 改一处漏一处就高度不一致。旧版
+    -- imebar 没这个查询时回退到同 key 同公式的本地副本。
     -- cfont 是 KOReader 全局资源; 辣条未安装时这个 face 仍存在, 视觉退化为
     -- "换了个字体", 但候选内容/交互不变, 可接受。
+    local ime_api = package.loaded["imebar_api"]
     local G_settings = rawget(_G, "G_reader_settings")
     local font_saved = G_settings and G_settings:readSetting("imebar_font_size")
-    local bar_base = (type(font_saved) == "number" and font_saved >= 18 and font_saved <= 64)
+    local bar_base
+    if ime_api and type(ime_api.getFontSize) == "function" then
+        local ok, fs = pcall(ime_api.getFontSize)
+        if ok and type(fs) == "number" and fs >= 18 then bar_base = fs end
+    end
+    bar_base = bar_base or ((type(font_saved) == "number" and font_saved >= 18 and font_saved <= 64)
         and font_saved or (function()
             local short = math.min(Screen:getWidth(), Screen:getHeight())
             return short > 600 and math.min(64, 24 + math.floor((short - 600) / 100)) or 24
-        end)()
+        end)())
     local ok_face, bar_face = pcall(function() return Font:getFace("cfont", bar_base) end)
     if ok_face and bar_face then
         local g_cjk, g_desc
@@ -179,14 +184,29 @@ function VTermView:init()
     end
     -- 上下留白 0, 与 imebar 的 pad_v=0 对齐(用户要求字条紧贴文字统一高度)。
     self.bar_h = math.max(1, self.cjk_ink_h + self.cjk_desc)
+    local local_bar_h = self.bar_h
+    -- 条带高度以辣条为准(widget 模式它画在这条带里): 字体/字号已在上面问
+    -- getFontSize() 对齐, 两边度量的 ink_h+desc 天然相等。⚠ getBarHeight 是信任
+    -- 边界: 真机见过它偶发返回异常大值(153px vs 正常 61px), 只在 <=1.5x 本地
+    -- 度量时才采纳, 否则回退本地值 —— 绝不无条件信任。这个 self.bar_h 是后续
+    -- 网格预留 + 条带锚点 + widget 高度的**唯一来源**(见 _vtImeBandRect)。
+    if ime_api and type(ime_api.getBarHeight) == "function" then
+        local ok, bh = pcall(ime_api.getBarHeight)
+        if ok and type(bh) == "number" and bh > 0 and bh <= local_bar_h * 1.5 then
+            self.bar_h = bh
+        end
+    end
     self.bar_h_full = self.bar_h -- 条带全高; 非 IME 布局归零给网格腾行
     self.cols = math.max(20, math.floor(self.width / self.cell_w))
-    self.avail_rows_h = math.max(self.bar_h, self.height - self.bar_h)
-    self.rows = math.max(3, math.floor(self.avail_rows_h / self.cell_h))
-
     -- InputText 结构: FrameContainer(margin+bordersize+padding) > TextBoxWidget
-    -- 网格从该内边距之后起画
+    -- 网格从该内边距之后起画。
+    -- 网格可用高 = 网格顶(y+off) 到条带顶(框架底-bar_h): 即框架高 - 条带 - 上内边距。
+    -- 旧公式 height-bar_h 少算了一个 off(框架底比内容底低 off), 末行与条带/键盘
+    -- 之间总空出约一行(用户报「光标和软键盘间总有 1 行空白」)。
     self._inner_off = (self.margin or 0) + (self.bordersize or 0) + (self.padding or 0)
+    local frame_h = (self.dimen and self.dimen.h) or (self.height + 2 * self._inner_off)
+    self.avail_rows_h = math.max(self.bar_h, frame_h - self.bar_h - self._inner_off)
+    self.rows = math.max(3, math.floor(self.avail_rows_h / self.cell_h))
 
     self._cell_tmp = ffi.new("VTermScreenCell")
     self._pos_tmp = ffi.new("VTermPos")
@@ -209,55 +229,165 @@ function VTermView:init()
     self:_vt_tryImebar()
 end
 
--- 检测拼音辣条并请求 widget 本体模式。真正的挂载(mountExternal)延迟到
--- paintTo 拿到本 view 的屏幕绝对坐标后做 —— 锚定矩形需要 dimen.x/y，init 时尚无。
--- 这里只记下"意图"，避免每次 paintTo 重复调 mount。
+-- 拼音辣条(imebar.koplugin)在场时, 候选走它的引擎增强模式, 条带位由本 view
+-- 提供(不新建 widget、不盖功能键)。检测按辣条兼容指南: API 表存在 ≠ 可用
+-- (装过但被禁用也会写入 loaded), isEnabled() 明确说"没启用"就整场放弃;
+-- 旧版没有 isEnabled 时靠注册的返回值判定。
 function VTermView:_vt_tryImebar()
     local api = package.loaded["imebar_api"]
-    if not api or type(api.mountExternal) ~= "function" then return end
+    if not api then return end
+    if (self.bar_h or 0) <= 0 then return end -- EN 直通布局无条带
+    if type(api.registerAnchor) ~= "function" and type(api.mountExternal) ~= "function" then return end
+    if type(api.isEnabled) == "function" then
+        local ok, on = pcall(api.isEnabled)
+        if ok and not on then return end -- 装了解但禁用: 本次终端不重试, 重新打开生效
+    end
     self._vt_imebar_want = true
+    self._vt_imebar_retry = 0
+    -- 真机启动时 UIManager:nextTick 可能还没跑起来就丢了 → want 一直挂着、
+    -- mount 从不执行(A1 active=nil)。用 scheduleIn 兜底(比 nextTick 可靠),
+    -- 多次重试直到 dimen 就绪/插件加载完。
+    for _, d in ipairs({0.1, 0.3, 0.6, 1.0, 1.5, 2.5}) do
+        UIManager:scheduleIn(d, function()
+            if self._vt_imebar_want then self:_vt_mountImebarWidget() end
+        end)
+    end
+    self:_vt_scheduleImebarMount()
 end
 
--- 在 paintTo 中把辣条 widget 锚到本 view 预留的条带位。矩形 = 条带绘制区
--- (与 paintTo 白底/细线同一区间)，字体两边都用 cfont 故高度天然一致。
-function VTermView:_vt_mountImebarWidget()
-    if not self._vt_imebar_want or self._vt_imebar_active then return end
-    if not self.dimen or not self.dimen.x then return end -- 还未拿到绝对坐标
-    if (self.bar_h or 0) <= 0 then return end             -- EN 直通布局无条带
-    local api = package.loaded["imebar_api"]
-    if not api or type(api.mountExternal) ~= "function" then return end
+-- 挂载/注册一律 nextTick 延后(UIManager:show 不能在 paintTo 里改 widget 栈)。
+-- 去重靠 _vt_imebar_mount_pending。
+function VTermView:_vt_scheduleImebarMount()
+    if self._vt_imebar_mount_pending then return end
+    self._vt_imebar_mount_pending = true
+    UIManager:nextTick(function()
+        self._vt_imebar_mount_pending = nil
+        if self._vt_imebar_want then self:_vt_mountImebarWidget() end
+    end)
+end
+
+-- 条带下沿(屏幕 y)：本 view 下方紧邻矮条(按钮栏)的顶沿。view 底与按钮栏之间
+-- 那条白色空隙属于按钮栏上边距 —— 若条带只占 view 底以上那一条高、候选字在其
+-- 内部居中，视觉上会紧贴上沿、下方一大片白(用户实测「靠上对齐」)。把整条缝隙
+-- 都归条带，字才在"网格→按钮栏"这一段里真正上下居中。找不到按钮栏(收键盘/
+-- 布局未定)退回 view 底。
+function VTermView:_vtImeBandBottom()
+    local p = self._vt_plugin
+    local vg = p and p.dialog and p.dialog.vgroup
     local off = self._inner_off or 0
-    local avail_h = self.avail_rows_h or (self.rows * self.cell_h)
-    -- 条带下沿保持吃到底(=InputText 底=键盘上沿, 与辣条普通模式同位 —— 辣条
-    -- 就是紧贴键盘顶的), 高度严格 = self.bar_h(与辣条同度量同值, 上下间距 0)。
-    -- 上沿相应下移: 网格末行与条带之间露出网格取整余数的白缝(≤一行字符高)。
-    -- 此前 rect 吃掉网格底以下全部空间(高 20~50px 超辣条); 上一版又紧贴网格
-    -- 导致与软键盘间隙大(用户实测)。两者都对齐辣条: 贴键盘 + bar_h 高。
-    local band_bottom = self.dimen.y + off + avail_h + self.bar_h + off
-    -- 横向吃满全屏(x=0, w=屏宽) —— 与辣条普通模式完全同宽同位(placeAbove 非
-    -- 外部路径就是 0/屏宽)。此前用网格矩形, 左边缩进 frame 内边距、右边缩进
-    -- 列数取整余数, 细线到屏幕边缘有明显空隙(用户实测); 文字起点 text_gap
-    -- 两模式一致, 命中矩形随 paintTo 的 x 自适应, 引擎 _imebar_geo 的
-    -- avail_w(按屏宽算) 也恰好对上。
-    local rect = {
-        x = 0,
-        y = band_bottom - math.max(6, self.bar_h),
-        w = Screen:getWidth(),
-        h = math.max(6, self.bar_h),
-    }
+    local bottom = self.dimen.y + off + (self.avail_rows_h or (self.rows * self.cell_h))
+        + (self.bar_h or 0) + off
     local kb = self.keyboard
-    if api.mountExternal(kb, rect) then
+    local kb_y = kb and kb.dimen and kb.dimen.y
+    if type(vg) == "table" then
+        local idx
+        for i = 1, #vg do
+            local c = vg[i]
+            if c == self or (type(c) == "table" and c[1] == self) then idx = i break end
+        end
+        for j = (idx or 0) + 1, idx and #vg or 0 do
+            local c = vg[j]
+            local cy = (type(c) == "table" and c[1] and c[1].dimen and c[1].dimen.y)
+                or (type(c) == "table" and c.dimen and c.dimen.y)
+                or nil
+            -- 只认键盘顶上方的那一条(按钮栏); 键盘本身/范围外的跳过
+            if cy and cy > 0 and (not kb_y or cy <= kb_y) then
+                bottom = cy
+                break
+            end
+        end
+    end
+    -- ⚠ Lua 里 0 是真值: 键盘重建/收起瞬间 kb.dimen.y=0, 若直接 `bottom>kb_y` 会把
+    -- bottom 钳成 0 → 字条 y=0-bar_h=-27 画到屏幕外(日志 region 0 -27 540 27,
+    -- 用户报「vim 里没字条/连细线都没有」的根因)。只有 kb_y 是有效正值才钳。
+    if kb_y and kb_y > 0 and bottom > kb_y then bottom = kb_y end
+    return bottom
+end
+
+-- 本 view 预留的候选条带矩形(屏幕坐标)。高度严格 = bar_h(字体决定, 不变高),
+-- **紧贴键盘上方**(下沿 = 按钮栏顶): 与辣条普通模式 placeAbove 完全同位 —— 用户
+-- 预期输入法字条就该在键盘正上方。真机网格底到键盘顶的缝隙远大于模拟器(真机
+-- 上百 px), 若在缝隙里居中会把字条推到半空、离键盘很远(用户报「看不到候选字/
+-- 高度不对」)。字在字条内的上下居中由 imebar 的 paintTo 负责, 与本矩形无关。
+-- ⚠ 高度必须用 self.bar_h —— 网格行数(avail_rows_h/rows)按同一个值预留。
+-- 曾在这里二次问 getBarHeight() 用外部值画条带: 两边不一致时(外部最大 1.5x)
+-- 条带顶 gap_bottom-bh 会上移侵入网格最后一行, 盖住光标提示符。字号已在 init
+-- 里问过 getFontSize() 对齐, 无需再问高度。
+-- 还没拿到绝对坐标 / EN 直通布局返回 nil。
+function VTermView:_vtImeBandRect()
+    if not self.dimen or not self.dimen.x then return nil end
+    -- ⚠ 真机(219)「进终端前是中文键盘→字条过高遮光标」决定性根因: 全屏 dialog
+    -- 初次创建时 view 尚未定位, dimen.y=0(正常 89)。此时 _vtImeBandBottom 按
+    -- dimen.y=0 算出 bottom=843 → rect.y=782, 字条从终端正文区压到按钮栏、遮住
+    -- 光标。registerAnchor 一旦记住这个错误矩形就置 want=nil、重试全停, 只有
+    -- 切 En→zh 触发 provider 重问才修正(用户实测)。dimen.y<=0 = 还没定位,
+    -- 返回 nil 让 scheduleIn 重试等到 dimen.y=89 的有效几何再注册。
+    if (self.dimen.y or 0) <= 0 then return nil end
+    local bh = self.bar_h
+    if (bh or 0) <= 0 then return nil end
+    local gap_bottom = self:_vtImeBandBottom()
+    local y = gap_bottom - bh
+    -- 兜底: 几何还没算对时 y 可能 <0(键盘 dimen 全 0、dview 未定位等), 返回 nil
+    -- 让 mount 的重试等到有效几何, 绝不把字条画到屏幕外(region y=-27 那种)。
+    if y < 0 then return nil end
+    return { x = 0, y = y, w = Screen:getWidth(), h = bh }
+end
+
+function VTermView:_vt_mountImebarWidget()
+    if not self._vt_imebar_want then return end
+    local api = package.loaded["imebar_api"]
+    if not api then self._vt_imebar_want = nil; return end
+    local kb = self.keyboard
+    -- 活锚点(新版 imebar): 只交一个"随时可问"的位置函数, 键盘显隐/切布局由
+    -- 辣条自己重问重挂 —— 宿主不再需要在每次 dialog 重建后补挂(漏挂一次就是
+    -- 一条空白带/白屏)。首次注册可能还没拿到 dimen(矩形 nil): 保留 want,
+    -- paintTo 拿到坐标后再问一次。
+    if type(api.registerAnchor) == "function" then
+        local registered = api.registerAnchor(function() return self:_vtImeBandRect() end, kb)
+        local rect = self:_vtImeBandRect()
+        -- 真机首次进终端可能遇到两种"还没就绪": ①view 的 dimen 没定(rect nil)
+        -- ②imebar 插件加载晚于 vterm, registerAnchor 返回 false(它还没 install)。
+        -- 这里静默失败保留 want; 重试由 _vt_tryImebar 的多次 scheduleIn + paintTo
+        -- 共同负责(见 _vt_tryImebar)。
+        if not registered or not rect then return end
+        -- ⚠ active 以 registerAnchor 的返回为准, 不看 mountExternal —— 真机首次
+        -- 进终端时 imebar 的 bar 还没 ready, mountExternal 返回 false, 若据此不置
+        -- active, vterm 就一直画自绘条带 + imebar 后来又显示 = 看不到候选/重叠。
+        -- 活锚点注册成功后 imebar 自己会在 ready 后显示, 宿主只需让出自绘条带。
+        if registered then
+            -- 尽力再静态 mount 一次(让当前键盘立刻显示), 失败也无妨(锚点会兜底)
+            if type(api.mountExternal) == "function" then
+                pcall(api.mountExternal, kb, rect)
+            end
+            self._vt_imebar_want = nil
+            self._vt_imebar_active = true
+            self._vt_imebar_retry = 0
+        end
+        return
+    end
+    -- 旧版 imebar(无活锚点 API): 静态挂载。矩形是一次性快照, 键盘重建/
+    -- 切布局后由 vterm 自己重挂(main.lua 的 reinit/toggle 路径会再 call 过来)。
+    if not self.dimen or not self.dimen.x then return end
+    if (self.bar_h or 0) <= 0 then return end
+    if type(api.mountExternal) ~= "function" then return end
+    local rect = self:_vtImeBandRect()
+    if rect and api.mountExternal(kb, rect) then
+        self._vt_imebar_want = nil
         self._vt_imebar_active = true
     end
 end
 
--- 注销 widget(换布局到 EN / 收起终端时): 交还引擎原生路径。
+-- 注销(换布局到 EN / 收起终端时): 交还引擎原生路径。
 function VTermView:_vt_releaseImebar()
     self._vt_imebar_want = nil
     if not self._vt_imebar_active then return end
     local api = package.loaded["imebar_api"]
-    if api and type(api.unmountExternal) == "function" then
-        api.unmountExternal()
+    if api then
+        if type(api.unregisterAnchor) == "function" then
+            pcall(api.unregisterAnchor) -- 内部会 unmount + 复位引擎门控
+        elseif type(api.unmountExternal) == "function" then
+            pcall(api.unmountExternal)
+        end
     end
     self._vt_imebar_active = nil
 end
@@ -293,7 +423,9 @@ function VTermView:_vt_setBarVisible(visible)
     if (self.bar_h or 0) == target then return false end
     self.bar_h = target
     local old_rows = self.rows
-    self.avail_rows_h = math.max(self.bar_h, self.height - self.bar_h)
+    -- 与 init 同公式: 框架高 - 条带 - 上内边距(见 init 注释)
+    local frame_h = (self.dimen and self.dimen.h) or (self.height + 2 * (self._inner_off or 0))
+    self.avail_rows_h = math.max(self.bar_h, frame_h - self.bar_h - (self._inner_off or 0))
     self.rows = math.max(3, math.floor(self.avail_rows_h / self.cell_h))
     self:refreshInputBar()
     -- 条带收放必须显式刷掉旧像素: rows 未变时 _applyTerminalSize 早退、
@@ -321,6 +453,24 @@ function VTermView:_watchKeyboardLayout()
     rawset(kb, "_vt_layout_watched", true)
     local orig_set = kb.setKeyboardLayout
     kb.setKeyboardLayout = function(k, layout, ...)
+        -- imebar 包的是 VirtualKeyboard 类方法(orig_set 内部), 它切布局时会问
+        -- anchor provider: 若此刻 bar_h=0(上一个是 EN 布局)provider 返 nil →
+        -- imebar bar:close() → vim 里字条消失。必须**先恢复条带高度**, 再让
+        -- orig_set 走 imebar hook, provider 才拿得到有效矩形。其余 wrapper 同步
+        -- 仍放 orig_set 之后(依赖新布局的 IME 类已加载)。
+        local mod_name = k.lang_to_keyboard_layout and k.lang_to_keyboard_layout[layout]
+        if mod_name then
+            self._vt_bar_visible = true
+            -- ⚠ 这里是首次把条带高度从 0 恢复(EN→zh)的路径: rows 会缩(23→21)。
+            -- 必须在此同步网格/PTY —— 不能指望后面 _syncImeWrapper 里那次
+            -- _vt_setBarVisible(true): 它因 bar_h 已就位 early-return false,
+            -- rows_changed 恒 false, resize_cb 永不触发 → PTY 仍按旧行数跑,
+            -- 光标停在被压掉的末行(row 22 >= rows 21)越界不画 = 看不到正在
+            -- 输入的命令(219 真机探针实锤)。
+            if self:_vt_setBarVisible(true) and self._vt_resize_cb then
+                self._vt_resize_cb()
+            end
+        end
         orig_set(k, layout, ...)
         self:_syncImeWrapper(layout)
     end
@@ -334,9 +484,12 @@ function VTermView:_syncImeWrapper(new_layout)
         local ok, mod = pcall(require, "ui/data/keyboardlayouts/" .. mod_name)
         if ok and mod and mod.wrapInputBox then
             self:_wrapImeFunc() -- VK:init 刚包装完新 IME, 把它的 func 纳入边界
-            self:_vt_tryImebar() -- 切回拼音布局: 重新接辣条候选出口
             self._vt_bar_visible = true
-            if self:_vt_setBarVisible(true) and self._vt_resize_cb then
+            local rows_changed = self:_vt_setBarVisible(true)
+            -- 须在条带恢复(bar_h>0)之后再接管辣条: init 期 bar_h=0 会被当成
+            -- 直通布局跳过, 切回中文后条带就没人画(空白带)
+            self:_vt_tryImebar()
+            if rows_changed and self._vt_resize_cb then
                 self._vt_resize_cb() -- rows 变了: 网格/PTY winsize 同步
             end
             return
@@ -620,7 +773,20 @@ function VTermView:_vtKeyEventEnd(char, before_len)
         -- 差分比较必须同步, 否则回车会被误判成 IME 组词写入而静默)
         local norm_c = char and char:gsub("\r", "\n") or char
         local norm_a = appended:gsub("\r", "\n")
-        if norm_a ~= norm_c then
+        -- ⚠ 选字提交(空格/数字): 候选比拼音码长时(mm→莫名其妙, 2 字母→4 汉字)
+        -- 净增, appended=候选字≠所按键, 会被下面"组词写入"分支吞掉 → 第一次
+        -- 选字不上字, 下次空格才连草稿一起发(带多余空格)、退格随之错乱。用户
+        -- 实测「非 vterm 界面正常」证明引擎无问题, 只在本差分边界误判。
+        -- 判据: IME 活跃 + IME 提交键(空格或数字) + 净增字符数>1(候选是多个
+        -- 汉字; 自定义编码延续 k8sjk 的 8 只净增 1 个 ASCII 字符, 不误伤) +
+        -- 有未提交码。翻页(→/←)是 compose key 前面已 return; v 模式单空格走
+        -- vCommit 独立 return 不到这里 —— 均不误伤。
+        local is_commit_key = char == " " or (type(char) == "string" and #char == 1
+            and char:byte() >= 48 and char:byte() <= 57) -- 空格 or 0-9 数字选字
+        local net_chars = after_len - before_len
+        local sep_commit = ime_active and is_commit_key and net_chars > 1
+            and before_len > self._vt_sent
+        if norm_a ~= norm_c and not sep_commit then
             -- IME 组词写入: 光标在行中先回拉已提交行尾(组词区只认行尾)
             local pos = pre_pos or clin + 1
             pullToLineTail(self, pos, clin)
@@ -1599,14 +1765,10 @@ function VTermView:paintTo(bb, x, y)
     self.dimen.x = x
     self.dimen.y = y
 
-    -- 辣条 widget 本体模式：首次拿到绝对坐标后延迟挂载(不能在 paintTo 里
-    -- UIManager:show，改 widget 栈要在绘制之外)。nextTick 去重靠 _vt_imebar_active。
-    if self._vt_imebar_want and not self._vt_imebar_active and not self._vt_imebar_mount_pending then
-        self._vt_imebar_mount_pending = true
-        UIManager:nextTick(function()
-            self._vt_imebar_mount_pending = nil
-            if self._vt_imebar_want then self:_vt_mountImebarWidget() end
-        end)
+    -- 辣条 widget 模式：首次拿到绝对坐标后延迟挂载/注册(不能在 paintTo 里
+    -- UIManager:show，改 widget 栈要在绘制之外)。去重靠 _vt_imebar_mount_pending。
+    if self._vt_imebar_want and not self._vt_imebar_active then
+        self:_vt_scheduleImebarMount()
     end
 
     local off = self._inner_off
@@ -1627,8 +1789,9 @@ function VTermView:paintTo(bb, x, y)
     -- 花屏/闪字(C 排查)。条带顶 = dimen.y+off+avail_h+off = gy+avail_h+off。
     -- 非 widget 模式(自绘条带)仍需铺到条带下沿。
     local avail_h = self.avail_rows_h or gh
-    local bg_h = (avail_h + (self._inner_off or 0))
-        + ((self._vt_imebar_active and 0) or ((self.bar_h or 0) + (self._inner_off or 0)))
+    -- 白底范围: widget 模式铺到条带顶(gy+avail_h), 自绘模式连条带一起铺到框架底
+    -- (gy+avail_h+bar_h = y+框架高)。avail_h 已含上内边距校正(见 init), 不再加 off。
+    local bg_h = (self._vt_imebar_active and avail_h) or (avail_h + (self.bar_h or 0))
     bb:paintRect(gx, gy, gw, bg_h, Blitbuffer.COLOR_WHITE)
 
     local screen = self.screen
@@ -1762,13 +1925,10 @@ function VTermView:paintTo(bb, x, y)
         end
     end
 
-    -- 候选字条(独占键盘上方的窄条带): 下沿吃到底(=InputText 底=键盘上沿,
-    -- 与辣条普通模式同位), 高度严格 = bar_h(与辣条统一、上下间距 0); 网格
-    -- 末行与条带上沿之间露出网格取整余数的白缝(≤一行字符高, 大背景铺白)。
-    -- 仅 IME(zh 系)布局显示候选文字; EN 等直通布局只留白底。
-    local grid_bottom = gy + self.rows * cell_h
-    local avail_h = self.avail_rows_h or (self.rows * cell_h)
-    local band_bottom = gy + avail_h + (self.bar_h or 0) + (self._inner_off or 0)
+    -- 候选字条: 高度严格 = bar_h(字体决定), 紧贴键盘上方(下沿=按钮栏顶, 与
+    -- widget 模式 _vtImeBandRect 同一几何)。真机缝隙远大于模拟器, 居中会把字条
+    -- 推到半空。仅 IME(zh)布局显示候选文字。
+    local band_bottom = self:_vtImeBandBottom()
     local band_top = band_bottom - (self.bar_h or 0)
     if self._vt_bar_visible == false then return end
     if (self.bar_h or 0) <= 0 then return end -- 直通布局: 条带高度已归零

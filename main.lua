@@ -98,7 +98,7 @@ local _ = function(s)
     if _isZhUi() then return gettext(s) end
     return EN_STRS[s] or s
 end
-local VTERM_VERSION = "v1.5.5" -- "关于"弹窗展示
+local VTERM_VERSION = "v1.5.7" -- "关于"弹窗展示
 local ffi = require("ffi")
 
 local VTermPlugin = WidgetContainer:extend{
@@ -182,11 +182,13 @@ function VTermPlugin:init()
     if autotest == "1" or autotest == "2" or autotest == "3" or autotest == "4"
         or autotest == "5" or autotest == "6" or autotest == "7" or autotest == "8"
         or autotest == "9" or autotest == "10" or autotest == "11" or autotest == "12"
-        or autotest == "13" then
-        if autotest == "2" or autotest == "11" then
+        or autotest == "13" or autotest == "14" or autotest == "15" or autotest == "16"
+        or autotest == "17" then
+        if autotest == "2" or autotest == "11" or autotest == "14" or autotest == "16" or autotest == "17" then
             G_reader_settings:saveSetting("keyboard_layout", "zh_CN")
         end
-        if autotest == "4" or autotest == "5" or autotest == "12" or autotest == "13" then
+        if autotest == "4" or autotest == "5" or autotest == "12" or autotest == "13"
+            or autotest == "15" then
             G_reader_settings:saveSetting("keyboard_layout", "en") -- 直接 addChars 注入中文
         end
         UIManager:scheduleIn(3, function()
@@ -213,6 +215,18 @@ function VTermPlugin:init()
     end
     if autotest == "13" then
         self:_runVimWrapSuite()
+    end
+    if autotest == "14" then
+        self:_runImebarAnchorSuite()
+    end
+    if autotest == "15" then
+        self:_runVimBandSuite()
+    end
+    if autotest == "16" then
+        self:_runVimZhDirectSuite()
+    end
+    if autotest == "17" then
+        self:_runSpaceSelectSuite()
     end
     if autotest == "6" then
         -- 纯视觉实证: seq 填网格 + 执行一条中文 echo(网格真 UTF-8) + 候选字条
@@ -1785,7 +1799,11 @@ function VTermPlugin:_reattachVTerm()
             if cont and cont[1] == view and cont.dimen then
                 cont.dimen.h = cont.dimen.h + view._vt_extra_h
             end
-            view.avail_rows_h = math.max(view.bar_h, view.height + view._vt_extra_h - view.bar_h)
+            -- 与 view.init 同公式 + 收起手术的 extra(原按钮栏空间并入网格):
+            -- 框架高+extra - 条带 - 上内边距, 末行不留空行
+            local fh = (view.dimen and view.dimen.h) or (view.height + 2 * (view._inner_off or 0))
+            view.avail_rows_h = math.max(view.bar_h,
+                fh + (view._vt_extra_h or 0) - view.bar_h - (view._inner_off or 0))
             view.rows = math.max(3, math.floor(view.avail_rows_h / view.cell_h))
             -- ⚠️ VerticalGroup 的 _size/_offsets 是布局缓存, 结构变更后必须
             -- resetLayout, 否则 paintTo 用旧 offsets → 条目错位 → 51 行 nil 崩。
@@ -2262,6 +2280,452 @@ function VTermPlugin:_runLayoutSwitchSuite()
 
     at(0.5, function() self:_suiteLog("SUITE DONE") end)
 end
+
+-- ============ VTERM_AUTOTEST=14: 拼音辣条活锚点(registerAnchor)真集成 ============
+-- 真实 imebar(带活锚点 API) + 真实 vterm, 全链路验证兼容模式:
+--   zh 进终端 → vterm 注册活锚点, 辣条 widget 锚到 vterm 条带矩形;
+--   真实推送入口 imebar_bar_push → 锚定条带收到候选串;
+--   en → 注销锚点、条带关闭; 切回 zh → 重新接管且矩形/显示都回来;
+--   无活锚点 API 的旧版辣条 → 回退静态 mountExternal(v1.5.5 老路径)。
+-- 回归点: 以前靠 vterm 自己在 dialog 重建后重挂, 漏挂一次 = 一条空白带。
+function VTermPlugin:_runImebarAnchorSuite()
+    local t = 3.2
+    local function at(dt, fn)
+        t = t + dt
+        UIManager:scheduleIn(t, function()
+            if self.pty and self.pty:isAlive() and self.view then fn() end
+        end)
+    end
+    local check_id = 0
+    local function check(name, fn)
+        check_id = check_id + 1
+        local id = check_id
+        at(0.05, function()
+            local ok, detail = pcall(fn)
+            self:_suiteLog(("ACHECK%02d %s: %s | %s"):format(id, name, ok and "PASS" or "FAIL", tostring(detail)))
+        end)
+    end
+    local api = function() return package.loaded["imebar_api"] end
+    local real_api = package.loaded["imebar_api"] -- A5 会临时换成 fake, 事后还原用
+    -- 锚定的 ImeBar 实例不在公开 API 里, 从 UIManager 窗口栈找(name="imebar")
+    local function barWidget()
+        for _, e in ipairs(UIManager._window_stack or {}) do
+            if e.widget and e.widget.name == "imebar" then return e.widget end
+        end
+    end
+    local function rectStr(r)
+        return r and ("%s,%s,%s,%s"):format(r.x, r.y, r.w, r.h) or "nil"
+    end
+
+    at(0.1, function() self:_suiteLog("IMEBAR ANCHOR SUITE START") end)
+
+    -- A1 zh: 活锚点被选用, vterm 条带矩形与辣条锚定矩形完全一致, 条带已显示
+    -- (等首帧画完再断言: 注册要等 paintTo 拿到 dimen 才是有效矩形)
+    at(1.2, function() end)
+    check("A1 zh→活锚点注册+矩形一致+已显示", function()
+        local a = assert(api(), "imebar_api 缺失")
+        assert(type(a.registerAnchor) == "function", "imebar 无活锚点 API(旧版)")
+        local v = self.view
+        local bar0 = barWidget()
+        -- 真机诊断: 无论断言成败, 先把完整几何写日志(排查字条过高/看不到候选)
+        self:_suiteLog(("GEO active=%s want=%s bar_h=%s bh=%s bar_dimen=%s bar_ink_h=%s face=%s kb_y=%s scr=%s rect=%s")
+            :format(tostring(v._vt_imebar_active), tostring(v._vt_imebar_want), tostring(v.bar_h),
+                tostring(a.getBarHeight()), rectStr(bar0 and bar0.dimen),
+                tostring(bar0 and bar0.ink_h), tostring(bar0 and bar0.face and bar0.face.size),
+                tostring(v.keyboard and v.keyboard.dimen and v.keyboard.dimen.y),
+                tostring(Device.screen:getHeight()), rectStr(v:_vtImeBandRect())))
+        -- vgroup 结构诊断: 每个直接子元素的 y/h, 以及它内部第一个元素的 y/h
+        local vg = self.dialog and self.dialog.vgroup
+        if type(vg) == "table" then
+            local parts = {}
+            for i = 1, #vg do
+                local c = vg[i]
+                local cy = type(c) == "table" and c.dimen and c.dimen.y
+                local ch = type(c) == "table" and c.dimen and c.dimen.h
+                local iy, ih
+                if type(c) == "table" and c[1] and c[1].dimen then
+                    iy, ih = c[1].dimen.y, c[1].dimen.h
+                end
+                parts[#parts+1] = ("[%d]%s/y%s h%s i=%s/%s/%s"):format(i,
+                    tostring(c.name or c.id or "?"), tostring(cy), tostring(ch),
+                    tostring(c[1] and (c[1].name or c[1].id or "?")), tostring(iy), tostring(ih))
+            end
+            self:_suiteLog("VGROUP " .. table.concat(parts, " | "))
+        end
+        assert(v._vt_imebar_active, "vterm 未进入辣条 widget 模式")
+        assert(not v._vt_imebar_want, "want 残留")
+        local rect = assert(v:_vtImeBandRect(), "vterm 条带矩形 nil")
+        local bar = assert(barWidget(), "条带未显示(UIManager 栈里没有 imebar)")
+        local er = bar._external_rect
+        assert(rectStr(er) == rectStr(rect), ("锚定矩形 %s ≠ 期望 %s"):format(rectStr(er), rectStr(rect)))
+        local bh = a.getBarHeight()
+        assert(type(bh) == "number" and bh > 0, "getBarHeight nil")
+        -- 几何断言: 条带高度严格 = vterm 给网格预留的 bar_h(不被缝隙撑高,
+        -- 也不被外部 getBarHeight 拉高侵入末行), 且紧贴键盘上方(下沿 = 按钮栏顶)。
+        assert(rect.h == v.bar_h, ("条带高 %s ≠ vterm bar_h %s(会盖住光标行)"):format(rect.h, v.bar_h))
+        -- 用 view 自己的 _vtImeBandBottom()(与 _vtImeBandRect 同源), 别在 vgroup
+        -- 里瞎找 y>0 的兄弟 —— 会误取标题栏(y=57)
+        local bt_y = v:_vtImeBandBottom()
+        assert(rect.y + rect.h == bt_y,
+            ("字条没贴键盘: 下沿 %s ≠ 按钮栏顶 %s"):format(rect.y + rect.h, bt_y))
+        return ("bar_h=%s rect=%s buttons_top=%s kb_top=%s"):format(
+            tostring(bh), rectStr(rect), tostring(bt_y),
+            tostring(v.keyboard and v.keyboard.dimen and v.keyboard.dimen.y))
+    end)
+
+    -- A2 真实推送入口: 候选串落到锚定条带上(不是 vterm 自绘条)
+    at(0.4, function()
+        local IME = package.loaded["ui/data/keyboardlayouts/generic_ime"]
+        assert(IME and IME.imebar_bar_push, "引擎无 imebar_bar_push")
+        IME.imebar_bar_push("ni hao 你好", false)
+    end)
+    check("A2 真推送→锚定条带收到候选", function()
+        local bar = assert(barWidget(), "条带未显示")
+        assert(bar.text == "ni hao 你好", "bar.text=" .. tostring(bar.text))
+        return "text ok"
+    end)
+
+    -- A2b 真实按键链路: 逐键 n/i 组词 → 条带必须是"你[...]"候选串, 不能空
+    -- (用户报「字条在, 但看不到候选字」——直接 push 能过, 真实键盘路径才算数)
+    at(0.4, function() if self.view then self.view:addChars("n") end end)
+    at(0.4, function() if self.view then self.view:addChars("i") end end)
+    at(0.6, function() end)
+    check("A2b 真实按键→条带显候选", function()
+        local bar = assert(barWidget(), "条带未显示")
+        assert(type(bar.text) == "string" and #bar.text > 0,
+            "bar.text 为空(候选没推到条带)")
+        assert(bar.text:find("你", 1, true), "候选串无「你」: " .. tostring(bar.text))
+        local IME = package.loaded["ui/data/keyboardlayouts/generic_ime"]
+        local live = IME and IME._live
+        return ("bar.text=%q code=%s lit=%s"):format(
+            bar.text:sub(1, 40),
+            tostring(live and live.imebar_code), tostring(live and live._literal))
+    end)
+
+    -- A2c 视觉取证: 条带区域截图(人工/像素核对"字条里到底画没画字")
+    at(0.2, function()
+        pcall(function()
+            Device.screen:shot("plugins/vterm.koplugin/band_shot.png")
+        end)
+    end)
+
+
+    -- A3 切 en: 注销锚点, 条带关闭, 引擎门控交还
+    at(0.5, function() self.view.keyboard:setKeyboardLayout("en") end)
+    check("A3 切en→注销锚点+条带关闭", function()
+        assert(not self.view._vt_imebar_active, "active 残留")
+        assert(self.view.bar_h == 0, "bar_h=" .. tostring(self.view.bar_h))
+        assert(barWidget() == nil, "条带仍在屏幕栈里")
+        return "released"
+    end)
+
+    -- A4 切回 zh: 重新注册, 矩形/显示自动回来(宿主零重挂)
+    at(0.5, function() self.view.keyboard:setKeyboardLayout("zh_CN") end)
+    check("A4 切回zh→锚点恢复+条带重现", function()
+        local v = self.view
+        assert(v._vt_imebar_active, "未重新接管")
+        local rect = assert(v:_vtImeBandRect(), "矩形 nil")
+        local bar = assert(barWidget(), "条带未重现")
+        assert(rectStr(bar._external_rect) == rectStr(rect), "矩形不一致")
+        return rectStr(rect)
+    end)
+
+    -- A5 旧版辣条回退: 临时换成只有 mountExternal 的 API → 必须走静态挂载
+    at(0.4, function()
+        local v = self.view
+        v:_vt_releaseImebar() -- 先交还真实辣条, 别留两条出口
+        local fake = { calls = 0 }
+        fake.mountExternal = function(kb, rect)
+            fake.calls = fake.calls + 1
+            fake.rect = rect
+            return true
+        end
+        fake.unmountExternal = function() end
+        package.loaded["imebar_api"] = fake
+        v:_vt_tryImebar()          -- 走 nextTick 调度
+        v:_vt_mountImebarWidget()  -- 再同步调一次, 断言语义确定
+        package.loaded["imebar_api"] = real_api -- 立刻还原真 API(保留 fake 表给断言)
+        self._fake_api = fake
+    end)
+    check("A5 旧版API→回退静态mountExternal", function()
+        local fake = assert(self._fake_api, "fake 未注入")
+        assert(fake.calls >= 1, "mountExternal 未被调用")
+        local v = self.view
+        assert(v._vt_imebar_active, "回退后未进入 widget 模式")
+        assert(rectStr(fake.rect) == rectStr(v:_vtImeBandRect()), "挂载矩形不一致")
+        return "mounts=" .. fake.calls
+    end)
+
+    -- A6 还原真实 API: 重新用活锚点接管(回退路径不留脏状态)
+    at(0.5, function()
+        self.view:_vt_releaseImebar() -- fake 的 unmountExternal, 复位 vterm 标志
+        self.view:_vt_tryImebar()     -- nextTick 里注册, 给一拍再断言
+    end)
+    at(0.6, function() end)
+    check("A6 还原API→活锚点重新接管", function()
+        local a = api()
+        assert(type(a.registerAnchor) == "function", "真实 API 未还原")
+        assert(self.view._vt_imebar_active, "未重新接管")
+        assert(barWidget() ~= nil, "条带未重新显示")
+        return "anchored again"
+    end)
+
+    at(0.5, function() self:_suiteLog("SUITE DONE") end)
+end
+
+-- ======== VTERM_AUTOTEST=15: vim 内的候选条几何/内容(用户报「vim 里也要同样修」) ========
+-- shell 与 vim 的界面差异: vim 走 alternate screen + 可能布局切换(键盘重排), 条带
+-- 下沿仍必须是按钮栏顶(否则候选字贴顶), 且真实按键要有候选。
+function VTermPlugin:_runVimBandSuite()
+    local t = 3.2
+    local function at(dt, fn)
+        t = t + dt
+        UIManager:scheduleIn(t, function()
+            if self.pty and self.pty:isAlive() and self.view then fn() end
+        end)
+    end
+    local check_id = 0
+    local function check(name, fn)
+        check_id = check_id + 1
+        local id = check_id
+        at(0.05, function()
+            local ok, detail = pcall(fn)
+            self:_suiteLog(("BCHECK%02d %s: %s | %s"):format(id, name, ok and "PASS" or "FAIL", tostring(detail)))
+        end)
+    end
+    local view = function() return self.view end
+    local function barWidget()
+        for _, e in ipairs(UIManager._window_stack or {}) do
+            if e.widget and e.widget.name == "imebar" then return e.widget end
+        end
+    end
+    local function buttonsTop()
+        local vg = self.dialog and self.dialog.vgroup
+        if type(vg) ~= "table" then return end
+        local idx
+        for i = 1, #vg do
+            local c = vg[i]
+            if c == self.view or (type(c) == "table" and c[1] == self.view) then idx = i break end
+        end
+        -- 只看 view 之后的兄弟(第一个是标题栏/本 view 自身, 取它们会误判)
+        for i = (idx or 0) + 1, #vg do
+            local c = vg[i]
+            local y = type(c) == "table" and c[1] and c[1].dimen and c[1].dimen.y
+            if y and y > 0 then return y end
+        end
+    end
+
+    at(0.1, function() self:_suiteLog("VIM BAND SUITE START") end)
+    at(0.5, function() view():sendBytes("rm -f /tmp/vt15.txt\n") end)
+    at(0.8, function() view():addChars("vim /tmp/vt15.txt") end)
+    at(0.8, function() view():addChars("\n") end)
+    at(1.5, function() view():addChars("i") end) -- 插入模式(en 布局)
+    at(0.5, function() view().keyboard:setKeyboardLayout("zh_CN") end)
+    at(0.8, function() view():addChars("n") end)
+    at(0.4, function() view():addChars("i") end)
+    at(0.8, function() end)
+
+    check("B1 vim内条带高=bar_h且居中", function()
+        local v = self.view
+        local rect = assert(v:_vtImeBandRect(), "rect nil")
+        local bt = assert(buttonsTop(), "找不到按钮栏")
+        assert(rect.h == v.bar_h, ("条带高 %s ≠ bar_h %s(被撑高)"):format(rect.h, v.bar_h))
+        assert(rect.y + rect.h == bt,
+            ("字条没贴键盘: 下沿 %s ≠ 按钮栏顶 %s"):format(rect.y + rect.h, bt))
+        assert(v._vt_imebar_active, "未进入辣条 widget 模式")
+        return ("rect=%s,%s,%s,%s bt=%s bar_h=%s"):format(
+            rect.x, rect.y, rect.w, rect.h, bt, v.bar_h)
+    end)
+    check("B2 vim内真实按键→条带有候选", function()
+        local bar = assert(barWidget(), "条带未显示")
+        assert(type(bar.text) == "string" and bar.text:find("你", 1, true),
+            "bar.text=" .. tostring(bar.text))
+        return bar.text:sub(1, 30)
+    end)
+    at(0.2, function()
+        pcall(function() Device.screen:shot("plugins/vterm.koplugin/vim_band_shot.png") end)
+        view():addChars("\27") -- Esc
+        view():addChars(":q!\n")
+    end)
+    at(1.0, function() self:_suiteLog("SUITE DONE") end)
+end
+
+-- ====== VTERM_AUTOTEST=16: zh 布局直接进 vim (复现用户「vim 下没字条」) ======
+-- 关键差异: 模式15 是 en 启动→进vim→再切zh(切布局会重新触发挂载);
+-- 用户真实场景常是 zh 布局直接敲 vim 命令(全程不切布局)。这条路下面
+-- orig_set/barFollowKeyboard 的时机不同, 之前没测过。
+function VTermPlugin:_runVimZhDirectSuite()
+    local t = 3.2
+    local function at(dt, fn)
+        t = t + dt
+        UIManager:scheduleIn(t, function()
+            if self.pty and self.pty:isAlive() and self.view then fn() end
+        end)
+    end
+    local check_id = 0
+    local function check(name, fn)
+        check_id = check_id + 1
+        local id = check_id
+        at(0.05, function()
+            local ok, detail = pcall(fn)
+            self:_suiteLog(("CCHECK%02d %s: %s | %s"):format(id, name, ok and "PASS" or "FAIL", tostring(detail)))
+        end)
+    end
+    local view = function() return self.view end
+    local function barWidget()
+        for _, e in ipairs(UIManager._window_stack or {}) do
+            if e.widget and e.widget.name == "imebar" then return e.widget end
+        end
+    end
+    local function state(tag)
+        local v = self.view
+        local bar = barWidget()
+        self:_suiteLog(("CSTATE %s active=%s want=%s barvis=%s bar_h=%s layout=%s bar_shown=%s bar_dimen=%s focused=%s"):format(
+            tag, tostring(v._vt_imebar_active), tostring(v._vt_imebar_want),
+            tostring(v._vt_bar_visible), tostring(v.bar_h),
+            tostring(v.keyboard and v.keyboard.layout_setting),
+            tostring(bar and bar._shown), tostring(bar and bar.dimen and bar.dimen.y),
+            tostring(v.focused)))
+        -- vgroup 结构: 各兄弟元素 y/h, 定位按钮栏真实顶沿
+        local vg = self.dialog and self.dialog.vgroup
+        if type(vg) == "table" then
+            local parts = {}
+            for i = 1, #vg do
+                local c = vg[i]
+                local cy = type(c) == "table" and c.dimen and c.dimen.y
+                local ch = type(c) == "table" and c.dimen and c.dimen.h
+                local iy = (type(c) == "table" and c[1] and c[1].dimen) and c[1].dimen.y or nil
+                parts[#parts+1] = ("[%d]%s y=%s h=%s c1y=%s"):format(i,
+                    tostring(type(c) == "table" and (c.name or c.id) or "?"),
+                    tostring(cy), tostring(ch), tostring(iy))
+            end
+            self:_suiteLog("VG " .. table.concat(parts, " | "))
+        end
+    end
+
+    at(0.1, function() self:_suiteLog("VIM ZH-DIRECT SUITE START") end)
+    at(0.1, function() state("D0-enter") end)
+    -- zh 布局下直接敲 vim 命令(中文键盘也能打 ASCII), 全程不切布局
+    at(0.5, function() view():sendBytes("rm -f /tmp/vt16.txt\n") end)
+    at(0.8, function() view():addChars("vim /tmp/vt16.txt") end)
+    at(0.8, function() view():addChars("\n") end)
+    at(1.8, function() end)
+    check("C1 vim打开(zh直进)后字条仍在", function()
+        state("D1-vim-open")
+        local v = self.view
+        assert(v._vt_imebar_active, "active=nil (vim 里没接管字条)")
+        assert((v.bar_h or 0) > 0, "bar_h=0 (条带高度归零)")
+        local bar = assert(barWidget(), "条带 widget 不在窗口栈(没显示)")
+        assert(bar._shown, "条带 _shown=false")
+        return ("bar_h=%s bar_dimen=%s active=%s"):format(
+            tostring(v.bar_h), tostring(bar.dimen and bar.dimen.y), tostring(v._vt_imebar_active))
+    end)
+    -- 进插入模式, 打拼音
+    at(0.4, function() view():addChars("i") end)
+    at(0.5, function() end)
+    check("C2 插入模式字条仍在", function()
+        state("D2-insert")
+        local v = self.view
+        assert((v.bar_h or 0) > 0, "插入模式 bar_h=0")
+        return ("bar_h=%s active=%s"):format(tostring(v.bar_h), tostring(v._vt_imebar_active))
+    end)
+    at(0.4, function() view():onTextInput("n") end)
+    at(0.4, function() view():onTextInput("i") end)
+    at(0.6, function() end)
+    check("C3 打拼音后条带出现候选", function()
+        state("D3-typed")
+        local bar = assert(barWidget(), "条带未显示")
+        assert(type(bar.text) == "string" and bar.text:find("你", 1, true),
+            "bar.text=" .. tostring(bar.text))
+        return bar.text:sub(1, 30)
+    end)
+    at(0.2, function()
+        pcall(function() Device.screen:shot("plugins/vterm.koplugin/vim_zh_direct.png") end)
+        view():addChars("\27")
+        view():addChars(":q!\n")
+    end)
+    at(1.0, function() self:_suiteLog("SUITE DONE") end)
+end
+
+
+-- ============ VTERM_AUTOTEST=17: 空格选字「候选比拼音码长」提交(用户实测 mm→莫名其妙) ============
+-- 用户报障: 中文键盘输入 mm 显候选「莫名其妙[2默默无闻...]」, 按空格预期上词"莫名其妙",
+-- 实际第一次空格不上字, 第二次空格才出现且尾部多一个空格, 删除错乱。非 vterm 界面正常
+-- ⇒ 引擎无问题, 是 vterm 差分边界把"删码写候选后净增"误判为组词中间态而吞掉。
+-- 本套件注入 custom_codes mm→莫名其妙(4字>2码, 必触发净增), 逐键走 IME func 边界。
+function VTermPlugin:_runSpaceSelectSuite()
+    local t = 3.2
+    local function at(dt, fn)
+        t = t + dt
+        UIManager:scheduleIn(t, function()
+            if self.pty and self.pty:isAlive() and self.view then fn() end
+        end)
+    end
+    local function state(tag)
+        local v = self.view
+        local tail = table.concat(v.charlist, "", math.min(v._vt_sent + 1, #v.charlist + 1), #v.charlist)
+        self:_suiteLog(("%s len=%d sent=%d tail=%q"):format(tag, #v.charlist, v._vt_sent, tail))
+    end
+    -- 边界单元测试: 手工复刻 separate() 净增(候选比码长), 直接调
+    -- _vtKeyEventEnd(key, before_len), 断言选字提交键(空格/数字)被识别而
+    -- 组词中间态(字母/自定义码延续)不误伤。不依赖码表候选内容。
+    local function reset()
+        local v = self.view
+        v.charlist = {}; v._vt_sent = 0; v._vt_line_start = 0
+        v.charpos = 1; v._vt_bar_line = nil
+    end
+    local function result()
+        local v = self.view
+        return v._vt_sent, #v.charlist, table.concat(v.charlist, "", math.min(v._vt_sent + 1, #v.charlist + 1), #v.charlist)
+    end
+    at(0.1, function() self:_suiteLog("SPACE-SELECT SUITE START") end)
+    -- case1: mm → 空格选字 → 莫名其妙 (2码→4字, 净增)
+    at(0.3, function()
+        reset(); local v = self.view
+        v:_bufAppend("m"); v:_bufAppend("m")
+        table.remove(v.charlist); table.remove(v.charlist)
+        v:_bufAppend("莫名其妙")
+        local before_len = 2
+        state("C1-AFTER-SEP")
+        v:_vtKeyEventEnd(" ", before_len)
+        state("C1-AFTER-END")
+        self._s1_sent, self._s1_len, self._s1_tail = result()
+    end)
+    -- case2: mm → 数字2选字 → 默默无闻 (2码→4字, 净增)
+    at(0.3, function()
+        reset(); local v = self.view
+        v:_bufAppend("m"); v:_bufAppend("m")
+        table.remove(v.charlist); table.remove(v.charlist)
+        v:_bufAppend("默默无闻")
+        local before_len = 2
+        state("C2-AFTER-SEP")
+        v:_vtKeyEventEnd("2", before_len)
+        state("C2-AFTER-END")
+        self._s2_sent = select(1, result())
+    end)
+    local check_id = 0
+    local function check(name, fn)
+        check_id = check_id + 1
+        local id = check_id
+        at(0.1, function()
+            local ok, detail = pcall(fn)
+            self:_suiteLog(("SCHECK%02d %s: %s | %s"):format(id, name, ok and "PASS" or "FAIL", tostring(detail)))
+        end)
+    end
+    check("S1 空格选字净增提交", function()
+        local sent, len, tail = self._s1_sent, self._s1_len, self._s1_tail
+        assert(sent == 4 and len == 4 and tail == "", "sent=" .. tostring(sent) .. " len=" .. tostring(len) .. " tail=" .. tostring(tail))
+        return "sent=4"
+    end)
+    check("S2 数字选字净增提交", function()
+        -- 这是最后执行的一次 case(case3 之后), 需重跑 case2 才拿得到值 —— 改在 case2 后立刻存快照
+        local sent2 = self._s2_sent
+        assert(sent2 == 4, "数字选字 sent 应为 4, 实为 " .. tostring(sent2))
+        return "数字选字 sent=4"
+    end)
+    at(0.3, function() self:_suiteLog("SUITE DONE") end)
+end
+
 -- busybox vi 全屏编辑: 中文(删1字)/Eng(删1字符)/中文(删到行首), 过程屏面无残影,
 -- :wq 落盘后 od 校验字节层(被删字符不得残留)。
 function VTermPlugin:_runVimSuite()

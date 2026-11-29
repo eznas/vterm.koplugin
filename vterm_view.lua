@@ -2076,11 +2076,14 @@ function VTermView:paintTo(bb, x, y)
                 -- 曾把 invertRect 光标块推出网格 onto 键盘区成灰方块)
                 if #pe > 40 then pe = pe:sub(-40) end
                 if pe ~= "" then
-                    -- 先画黑字，光标块移到码末尾 —— 光标块是黑底 invertRect，
-                    -- 若先画它会把 preedit 首字母吃掉（黑字压黑块看不见）。
+                    -- pi agent 等 TUI 输入框是 reverse 黑底(网格绘制 2028 行:
+                    -- reverse=1 画黑底白字), 拼音码写死黑字压黑底=完全看不见
+                    -- (用户报「首字母显示黑色光标, 看不到字母」)。先铺白底再画
+                    -- 黑字, 任何宿主背景下 preedit 都清晰; 光标块移到码末尾。
                     local tw = TextWidget:new{ text = pe, face = self.face_mono,
                         fgcolor = Blitbuffer.COLOR_BLACK }
                     local tw_w = tw:getSize().w
+                    bb:paintRect(cur_x, cur_y, tw_w, cell_h, Blitbuffer.COLOR_WHITE)
                     tw:paintTo(bb, cur_x, cur_y + baseline - tw:getBaseline())
                     tw:free()
                     bb:invertRect(cur_x + tw_w, cur_y, cell_w, cell_h)

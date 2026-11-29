@@ -1864,7 +1864,13 @@ function VTermView:queueDirty(region)
     self._vt_extended = false
     local fn = function() self:_vtFlush() end
     self._vt_refresh_fn = fn
-    UIManager:scheduleIn(0.08, fn)
+    -- 单行小脏区定向提速(2026-11-29 用户反馈打字/候选回显比系统页慢):
+    -- 80ms 合并窗口是为多行突发输出防频闪设计的, 打字只脏光标行±窄条,
+    -- 等 80ms 纯亏。≤2 行的脏区把窗口降到 20ms——同一按键的行脏区+光标
+    -- 窄条(毫秒级先后到达)仍能合并成一刷, 延迟砍掉 3/4; 多行突发仍走
+    -- 80ms(+)防频闪。
+    local small = self.cell_h and region.h <= 2 * self.cell_h
+    UIManager:scheduleIn(small and 0.02 or 0.08, fn)
 end
 
 function VTermView:paintTo(bb, x, y)

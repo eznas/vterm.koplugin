@@ -183,7 +183,7 @@ function VTermPlugin:init()
         or autotest == "5" or autotest == "6" or autotest == "7" or autotest == "8"
         or autotest == "9" or autotest == "10" or autotest == "11" or autotest == "12"
         or autotest == "13" or autotest == "14" or autotest == "15" or autotest == "16"
-        or autotest == "17" then
+        or autotest == "17" or autotest == "19" or autotest == "20" or autotest == "21" then
         if autotest == "2" or autotest == "11" or autotest == "14" or autotest == "16" or autotest == "17" then
             G_reader_settings:saveSetting("keyboard_layout", "zh_CN")
         end
@@ -227,6 +227,43 @@ function VTermPlugin:init()
     end
     if autotest == "17" then
         self:_runSpaceSelectSuite()
+    end
+    if autotest == "19" then
+        self:_runBurstShotSuite()
+    end
+    if autotest == "21" then
+        self:_runStateProbeSuite()
+    end
+    if autotest == "20" then
+        -- 自测模式: 自动开 sessions[1](Termux SSH, 慢回显 ~150ms), 连拍 bb
+        -- 覆盖「nihao 空格上屏 → 空格」全过程。逐键走 addChars(func 包装路径,
+        -- 与真实键盘等价)。连拍 8-20s 覆盖 10-14s 的注入时刻。
+        G_reader_settings:saveSetting("keyboard_layout", "zh_CN")
+        UIManager:scheduleIn(3, function()
+            local sessions = self.session_mgr:list()
+            self:startTerminal(#sessions > 0 and sessions[1] or { type = "local" })
+        end)
+        local n = 0
+        local function snap20()
+            n = n + 1
+            pcall(function()
+                Device.screen:shot(self.path .. "/frames/f_" .. string.format("%03d", n) .. ".png")
+            end)
+        end
+        pcall(function() require("libs/libkoreader-lfs").mkdir(self.path .. "/frames") end)
+        os.execute("rm -f " .. self.path .. "/frames/*.png 2>/dev/null")
+        for i = 1, 80 do
+            UIManager:scheduleIn(8 + 0.15 * i, snap20)
+        end
+        -- 注入: 逐键 n i h a o + 空格(选字) + 空格(跳两格复现)
+        local keys = { {10.0,"n"},{10.5,"i"},{11.0,"h"},{11.5,"a"},{12.0,"o"},
+                       {12.8," "},{14.0," "} }
+        for _, k in ipairs(keys) do
+            UIManager:scheduleIn(k[1], function()
+                if self.view then self.view:addChars(k[2]) end
+            end)
+        end
+        UIManager:scheduleIn(8 + 0.15 * 81, function() self:_suiteLog("BURST DONE") end)
     end
     if autotest == "6" then
         -- 纯视觉实证: seq 填网格 + 执行一条中文 echo(网格真 UTF-8) + 候选字条
@@ -2653,6 +2690,120 @@ end
 -- 实际第一次空格不上字, 第二次空格才出现且尾部多一个空格, 删除错乱。非 vterm 界面正常
 -- ⇒ 引擎无问题, 是 vterm 差分边界把"删码写候选后净增"误判为组词中间态而吞掉。
 -- 本套件注入 custom_codes mm→莫名其妙(4字>2码, 必触发净增), 逐键走 IME func 边界。
+-- ============ VTERM_AUTOTEST=19: bb 连拍取证(用户手动操作 SSH 会话) ============
+-- 触发与用户打字确定性对齐: 轮询 echo.log 增量, 出现首个 WX(用户第一键)即启动连拍。
+-- boot+30s 固定延迟已被实测证伪(用户 boot+21s 就打字, 40s 窗口全错过)。
+-- 每帧落 SHOT n + 毫秒时间戳(与 pty dbg 同钟), 可与 WX/RX 逐帧对齐。
+function VTermPlugin:_runBurstShotSuite()
+    local n = 0
+    local logger = require("logger")
+    local function snap()
+        n = n + 1
+        pcall(function()
+            Device.screen:shot(self.path .. "/frames/f_" .. string.format("%03d", n) .. ".png")
+            local ok_t, time = pcall(require, "ui/time")
+            local us = ok_t and time and time.realtime and time.realtime() or 0
+            self:_suiteLog(string.format("SHOT %03d [%s.%03d]", n, os.date("%H:%M:%S"),
+                math.floor(us / 1000) % 1000))
+        end)
+    end
+    pcall(function() require("libs/libkoreader-lfs").mkdir(self.path .. "/frames") end)
+    os.execute("rm -f " .. self.path .. "/frames/*.png 2>/dev/null")
+    -- 记 echo.log 当前大小, 只认之后的增量里的 WX(旧日志已含 WX, 不能全文搜)
+    local ECHO_LOG = self.path .. "/echo.log"
+    local s0 = 0
+    do
+        local f = io.open(ECHO_LOG, "r")
+        if f then s0 = f:seek("end") or 0 f:close() end
+    end
+    self:_suiteLog(string.format("BURST ARMED s0=%d", s0))
+    local tries, MAX_TRIES = 0, 1200 -- 0.25s * 1200 = 5min 超时
+    local function poll()
+        tries = tries + 1
+        local grown = false
+        local f = io.open(ECHO_LOG, "r")
+        if f then
+            local size = f:seek("end") or 0
+            if size > s0 then
+                f:seek("set", s0)
+                local delta = f:read("*a") or ""
+                if delta:find("WX", 1, true) then grown = true end
+                s0 = size
+            end
+            f:close()
+        end
+        if grown then
+            self:_suiteLog("BURST GO")
+            for i = 1, 400 do
+                UIManager:scheduleIn(0.05 * i, snap)
+            end
+            UIManager:scheduleIn(0.05 * 401, function() self:_suiteLog("BURST DONE") end)
+        elseif tries < MAX_TRIES then
+            UIManager:scheduleIn(0.25, poll)
+        else
+            self:_suiteLog("BURST TIMEOUT no WX")
+        end
+    end
+    UIManager:scheduleIn(2, poll) -- 插件起来后 2s 开始盯
+end
+
+-- ============ VTERM_AUTOTEST=21: 光标列状态探针(219 你好+2间隙取证) ============
+-- 每 2s 轮询, view 就绪且状态有变时 dump 精确状态与像素几何:
+--   dimen/off/cell_w/cell_h + libvterm 光标(row,col) + 光标行 cell(chars,width)
+--   + 输入模型(charlist/charpos/_vt_sent/_vt_line_start)
+-- 与 fb 像素对账: 光标块画屏 x = dimen.x + _inner_off + col*cell_w。
+-- 若 state col=27 而像素在 col28 → +1 在绘制; 若 state col=28 → +1 在状态。
+function VTermPlugin:_runStateProbeSuite()
+    local last_key = nil
+    local function dump()
+        local v = self.view
+        if not (v and v.dimen and v.vt_lib and v.vt and v.screen) then
+            UIManager:scheduleIn(2, dump)
+            return
+        end
+        local ok, line = pcall(function()
+            local state = v.vt_lib.vterm_obtain_state(v.vt)
+            local p = ffi.new("VTermPos")
+            v.vt_lib.vterm_state_get_cursorpos(state, p)
+            local sc = v.vt_lib.vterm_obtain_screen(v.vt)
+            local cell = ffi.new("VTermScreenCell")
+            local cells = {}
+            for c = math.max(0, p.col - 6), math.min(p.col + 6, v.cols - 1) do
+                local cp = ffi.new("VTermPos"); cp.row = p.row; cp.col = c
+                if v.vt_lib.vterm_screen_get_cell(sc, cp, cell) == 1 then
+                    local chars = ""
+                    for i = 0, 5 do
+                        if cell.chars[i] == 0 then break end
+                        chars = chars .. cp2utf8(cell.chars[i])
+                    end
+                    cells[#cells + 1] = ("%d:w%d:%q"):format(c, cell.width, chars)
+                end
+            end
+            local key = table.concat(cells, " ") .. "|" .. p.row .. "," .. p.col
+                .. "|" .. table.concat(v.charlist or {}, "")
+            if key == last_key then return nil end
+            last_key = key
+            local ok_t, time = pcall(require, "ui/time")
+            local us = ok_t and time and time.realtime and time.realtime() or 0
+            local ts = string.format("[%s.%03d]", os.date("%H:%M:%S"),
+                math.floor(us / 1000) % 1000)
+            return string.format(
+                "%s GEO dimen=%s,%s off=%s cell=%sx%s rows=%s cols=%s bar_h=%s | CUR row=%d col=%d block_x=%.1f | CELLS %s | IME len=%s sent=%s charpos=%s ls=%s bar_line=%q hold=%s snap=%q",
+                ts, tostring(v.dimen.x), tostring(v.dimen.y), tostring(v._inner_off),
+                tostring(v.cell_w), tostring(v.cell_h), tostring(v.rows), tostring(v.cols),
+                tostring(v.bar_h),
+                p.row, p.col, (v.dimen.x or 0) + (v._inner_off or 0) + p.col * (v.cell_w or 0),
+                table.concat(cells, " "),
+                #(v.charlist or {}), tostring(v._vt_sent), tostring(v.charpos),
+                tostring(v._vt_line_start), tostring(v._vt_bar_line),
+                tostring(v._vt_pe_hold), tostring(v._vt_pe_snap))
+        end)
+        if ok and line then self:_suiteLog(line) end
+        UIManager:scheduleIn(2, dump)
+    end
+    UIManager:scheduleIn(2, dump)
+end
+
 function VTermPlugin:_runSpaceSelectSuite()
     local t = 3.2
     local function at(dt, fn)

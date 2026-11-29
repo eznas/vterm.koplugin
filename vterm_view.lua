@@ -859,17 +859,31 @@ function VTermView:_vtKeyEventEnd(char, before_len)
     -- busybox 1.28 的 readline, 非 UTF-8 locale)会把首字符拆成坏字节回显
     -- (嗯→å??); 逐字符 write+回显时 readline 整行重印、字节原样(真实
     -- 终端逐键等效)。_ctrlWrite 单字符粒度仍受 Ctrl 修饰语义约束。
+    local cur_col0 = self:_vtCursorCol()
     for _, ch in ipairs(util.splitToChars(tail)) do
         self:_ctrlWrite(ch)
     end
+    -- 直通字符已随 tail 发出: 清引擎 _literal。否则残留直通字(典型=空格,
+    -- 0x20 在引擎直通记录范围内)被 paintTo 的 preedit 覆盖画成隐形字,
+    -- 光标块画在 cur_x+宽度 = 右移 1 格(219 实测「你好+2 间隙」: pe=" "
+    -- 宽=17px=1 格, 格子全对、唯独光标块错位; 退格不触及引擎故 +1 恒定)。
+    -- preedit 只该有未发草稿, 已发送内容以远端回显为准。
+    local IME = package.loaded["ui/data/keyboardlayouts/generic_ime"]
+    if IME and IME._live then IME._live._literal = nil end
     -- preedit 无缝提交(2026-11-28 用户报 SSH 会话「nihao 回删再上屏」):
     -- 提交后暂不清光标行的 preedit 标脏 —— 拼音码继续显示, 等远端回显的
     -- damage 到达(同一次刷新里码被「你好」覆盖 = 无缝替换)。清码与回显
     -- 分两次刷 = 视觉回删, SSH 延迟波动决定合并与否(字节流取证: 异常
-    -- 两次零 PTY 字节, 被删的是本地画的 preedit)。0.5s 超时兜底(远端不
-    -- 回显/断线时不无限残影)。仅提交含汉字时启用, 回车换行直接刷。
+    -- 两次零 PTY 字节, 被删的是本地画的 preedit)。2s 超时兜底(实测 SSH 回显
+    -- 52ms~843ms 波动, 0.5s 曾被慢回显越过=回删复发; 远端不回显/断线时
+    -- 残影 2s 后仍清)。仅提交含汉字时启用, 回车换行直接刷。
+    -- ⚠ 回显先行判定(2026-11-29): _ctrlWrite 的 write-roundtrip 会同步处理
+    -- 回显(本地会话实锤: RX damage 11.941 早于 HOLD set 11.943) —— 回显已
+    -- 落格时 hold 前提不成立, 只会把过期码快照画在已更新的「你好」上直到
+    -- 2s 超时(「你好nihao」闪现)。光标已前进=回显已覆盖 → 跳过 hold。
     if self._vt_imebar_active and tail:find("\r", 1, true) == nil
-        and tail:find("\n", 1, true) == nil and tail:match("[\228-\233]") then
+        and tail:find("\n", 1, true) == nil and tail:match("[\228-\233]")
+        and (self:_vtCursorCol() or 0) <= (cur_col0 or 0) then
         self:_vtHoldPreedit()
     end
     -- 提交即刷条带: 净零提交(无候选预览可删)时本事件无缓冲改动, 不补刷则
@@ -877,12 +891,27 @@ function VTermView:_vtKeyEventEnd(char, before_len)
     self:refreshInputBar()
 end
 
+-- libvterm 光标列(0-based); 未挂 vt 返回 nil。提交路径判回显先行用。
+function VTermView:_vtCursorCol()
+    if not (self.vt_lib and self.vt) then return nil end
+    local state = self.vt_lib.vterm_obtain_state(self.vt)
+    local p = ffi.new("VTermPos")
+    self.vt_lib.vterm_state_get_cursorpos(state, p)
+    return p.col
+end
+
 -- 保持 preedit 显示直到远端回显覆盖它(见 _vtKeyEventEnd 提交段注释)。
 -- 记录当前光标行屏幕 y; queueDirty 收到覆盖该行的标脏(回显 damage)即解除;
--- 0.5s 超时兜底强制清。
+-- 2s 超时兜底强制清(实测回显最慢 843ms, 0.5s 会被越过)。
 local function holdlog(view, msg)
+    local ok_t, time = pcall(require, "ui/time")
+    local us = ok_t and time and time.realtime and time.realtime() or 0
     local f = io.open("/mnt/us/koreader/plugins/vterm.koplugin/hold_probe.log", "a")
-    if f then f:write(msg .. string.char(10)) f:close() end
+    if f then
+        f:write(string.format("[%s.%03d] ", os.date("%H:%M:%S"), math.floor(us / 1000) % 1000),
+            msg, string.char(10))
+        f:close()
+    end
 end
 function VTermView:_vtHoldPreedit()
     if not (self._vt_imebar_active and self.screen and self.vt_lib and self.vt) then return end
@@ -894,7 +923,7 @@ function VTermView:_vtHoldPreedit()
     self._vt_pe_hold = self.dimen.y + (self._inner_off or 0) + p.row * self.cell_h
     self._vt_pe_snap = self._vt_pe_code_key -- 提交前码快照(paintTo hold 期间续画)
     holdlog(self, "HOLD set y=" .. tostring(self._vt_pe_hold) .. " snap=" .. tostring(self._vt_pe_snap))
-    UIManager:scheduleIn(0.5, function()
+    UIManager:scheduleIn(2.0, function()
         if self._vt_pe_hold and self.dimen then
             self._vt_pe_hold = nil
             self._vt_pe_snap = nil -- 兜底强清: 快照一并作废
@@ -933,12 +962,18 @@ function VTermView:_vtCommitDraft()
         self._vt_bar_line = (self._vt_bar_line or "") .. tail
         self.charpos = after_len - ls + 1
     end
+    local cur_col0 = self:_vtCursorCol()
     for _, ch in ipairs(util.splitToChars(tail)) do
         self:_ctrlWrite(ch)
     end
-    -- 触摸选字提交同样保持 preedit 无缝(与 _vtKeyEventEnd 提交段同理由)
+    -- 同 _vtKeyEventEnd: 已发送的直通字符清引擎 _literal(防隐形 pe 顶格)
+    local IME = package.loaded["ui/data/keyboardlayouts/generic_ime"]
+    if IME and IME._live then IME._live._literal = nil end
+    -- 触摸选字提交同样保持 preedit 无缝(与 _vtKeyEventEnd 提交段同理由);
+    -- 回显先行判定同 _vtKeyEventEnd(write-roundtrip 已落格则跳过 hold)
     if self._vt_imebar_active and tail:find("\r", 1, true) == nil
-        and tail:find("\n", 1, true) == nil and tail:match("[\228-\233]") then
+        and tail:find("\n", 1, true) == nil and tail:match("[\228-\233]")
+        and (self:_vtCursorCol() or 0) <= (cur_col0 or 0) then
         self:_vtHoldPreedit()
     end
     self:refreshInputBar()
@@ -1790,6 +1825,10 @@ end
 function VTermView:queueDirty(region)
     -- 回显 damage 到达 = 该行将被本次重绘覆盖 → 解除 preedit 保持
     -- (提交后码与回显字在同一行, 合并成一次无缝刷新)
+    if self._vt_pe_hold then
+        holdlog(self, string.format("QD hold_y=%s region y=%d h=%d w=%d",
+            tostring(self._vt_pe_hold), region.y, region.h, region.w))
+    end
     if self._vt_pe_hold and region.y + region.h > self._vt_pe_hold
         and region.y <= self._vt_pe_hold + (self.cell_h or 0) then
         self._vt_pe_hold = nil
@@ -1858,6 +1897,18 @@ function VTermView:paintTo(bb, x, y)
     -- (gy+avail_h+bar_h = y+框架高)。avail_h 已含上内边距校正(见 init), 不再加 off。
     local bg_h = (self._vt_imebar_active and avail_h) or (avail_h + (self.bar_h or 0))
     bb:paintRect(gx, gy, gw, bg_h, Blitbuffer.COLOR_WHITE)
+
+    -- preedit 保持解除点: 本次重绘真正开始执行时才解除(回显已标 echo_seen),
+    -- 解除与覆盖严格同帧 —— 本次重绘画 cell("你好")同时码让位, 无缝替换。
+    -- 解除若放在 queueDirty(回显 damage 到达处), 与正式重绘之间隔着 80ms
+    -- 合并窗口, 空窗内任何重绘源(full 刷新/时钟)都会画出"码消失"的回删帧
+    -- (探针实锤: hold 生命周期正确而回删仍在)。
+    if self._vt_pe_hold and self._vt_pe_echo_seen then
+        self._vt_pe_hold = nil
+        self._vt_pe_snap = nil
+        self._vt_pe_echo_seen = nil
+        holdlog(self, "HOLD release-at-paint")
+    end
 
     local screen = self.screen
     local vt_lib = self.vt_lib

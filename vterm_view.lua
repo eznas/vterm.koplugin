@@ -889,6 +889,11 @@ function VTermView:_vtKeyEventEnd(char, before_len)
         and (self:_vtCursorCol() or 0) <= (cur_col0 or 0) then
         self:_vtHoldPreedit()
     end
+    -- 上字(含汉字提交)后延迟补刷一帧(见 _vtScheduleBandWash)
+    if self._vt_imebar_active and tail:match("[\228-\233]")
+        and tail:find("\r", 1, true) == nil then
+        self:_vtScheduleBandWash()
+    end
     -- 提交即刷条带: 净零提交(无候选预览可删)时本事件无缓冲改动, 不补刷则
     -- 条带残留上一帧的组词草稿(选中字已发送却仍显示)
     self:refreshInputBar()
@@ -940,6 +945,26 @@ end
 -- 但触摸(onGesture)直接调引擎 tapSelectCandidate → separate 用 raw_method_call
 -- 写候选字, 绕过事件边界 —— 汉字只进草稿不发, 表现为"点了没上字, 要再按空格"。
 -- 这里把未发草稿尾部一次性发 PTY(逻辑同 _vtKeyEventEnd 行尾提交段)。
+-- 上字后延迟 0.5s 补一次 fast 刷新(用户定案 2026-11-29): 组词→提交期间条带
+-- 连刷, A2 在中间态内容上不收敛=偶发局部花屏; 提交停顿点补刷一帧, 让 A2 在
+-- 最终内容上收敛。延迟单例: 0.5s 内连续提交只保留最后一次, 不重复刷。
+-- 宿主侧实现(imebar 0.6.11 起统一路径, 不加 vterm 分支): 直接脏父 dialog 的
+-- 条带矩形区域, 重绘时 imebar widget 自然跟画。
+function VTermView:_vtScheduleBandWash()
+    if self._vt_band_wash_fn then
+        UIManager:unschedule(self._vt_band_wash_fn)
+    end
+    local fn = function()
+        self._vt_band_wash_fn = nil
+        local rect = self:_vtImeBandRect()
+        if rect then
+            UIManager:setDirty(self.parent or self, "fast", rect)
+        end
+    end
+    self._vt_band_wash_fn = fn
+    UIManager:scheduleIn(0.5, fn)
+end
+
 function VTermView:_vtCommitDraft()
     local after_len = #self.charlist
     if after_len <= (self._vt_sent or 0) then
@@ -978,6 +1003,11 @@ function VTermView:_vtCommitDraft()
         and tail:find("\n", 1, true) == nil and tail:match("[\228-\233]")
         and (self:_vtCursorCol() or 0) <= (cur_col0 or 0) then
         self:_vtHoldPreedit()
+    end
+    -- 上字(含汉字提交)后延迟补刷一帧(见 _vtScheduleBandWash), 同 _vtKeyEventEnd
+    if self._vt_imebar_active and tail:match("[\228-\233]")
+        and tail:find("\r", 1, true) == nil then
+        self:_vtScheduleBandWash()
     end
     self:refreshInputBar()
 end

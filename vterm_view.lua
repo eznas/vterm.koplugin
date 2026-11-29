@@ -330,7 +330,11 @@ function VTermView:_vtImeBandRect()
     -- 兜底: 几何还没算对时 y 可能 <0(键盘 dimen 全 0、dview 未定位等), 返回 nil
     -- 让 mount 的重试等到有效几何, 绝不把字条画到屏幕外(region y=-27 那种)。
     if y < 0 then return nil end
-    return { x = 0, y = y, w = Screen:getWidth(), h = bh }
+    -- 必须是 Geom 而非裸 table: 调用方 _vtScheduleBandWash 把它直接入
+    -- UIManager:setDirty 的 _refresh_stack, 后面的刷新遍历会对栈内每个 region
+    -- 调 region:openIntersectWith(既有) → existing:area(), 裸 table 无该方法即崩
+    -- (2026-11-29 219 KOReader 重启根因, geometry.lua:217)。
+    return Geom:new{ x = 0, y = y, w = Screen:getWidth(), h = bh }
 end
 
 function VTermView:_vt_mountImebarWidget()
@@ -945,11 +949,11 @@ end
 -- 但触摸(onGesture)直接调引擎 tapSelectCandidate → separate 用 raw_method_call
 -- 写候选字, 绕过事件边界 —— 汉字只进草稿不发, 表现为"点了没上字, 要再按空格"。
 -- 这里把未发草稿尾部一次性发 PTY(逻辑同 _vtKeyEventEnd 行尾提交段)。
--- 上字后延迟 0.5s 补一次 fast 刷新(用户定案 2026-11-29): 组词→提交期间条带
--- 连刷, A2 在中间态内容上不收敛=偶发局部花屏; 提交停顿点补刷一帧, 让 A2 在
--- 最终内容上收敛。延迟单例: 0.5s 内连续提交只保留最后一次, 不重复刷。
--- 宿主侧实现(imebar 0.6.11 起统一路径, 不加 vterm 分支): 直接脏父 dialog 的
--- 条带矩形区域, 重绘时 imebar widget 自然跟画。
+-- 上字后延迟 0.5s 补一次 fast 帧, 让 A2 在最终内容上收敛(imebar 二值化后条带
+-- 纯黑白, fast 无损)。probe 实证过 ui 洗白治标不治本: 洗白后仍有 imebar fast
+-- 把灰阶写回(1/15 花屏), 根治=imebar paintTo 对 vterm 锚定态二值化, 这里回到 fast。
+-- 单例延迟 0.5s = 连续上字只在最后一次停顿时补一帧, 打字全程无感。
+-- 宿主侧实现: 脏父 dialog 的条带矩形, 重绘时 imebar widget 自然跟画。
 function VTermView:_vtScheduleBandWash()
     if self._vt_band_wash_fn then
         UIManager:unschedule(self._vt_band_wash_fn)
@@ -958,6 +962,7 @@ function VTermView:_vtScheduleBandWash()
         self._vt_band_wash_fn = nil
         local rect = self:_vtImeBandRect()
         if rect then
+            -- imebar 二值化后条带纯黑白, fast(A2) 无损, 补一帧让 A2 在最终内容收敛。
             UIManager:setDirty(self.parent or self, "fast", rect)
         end
     end

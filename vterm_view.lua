@@ -787,14 +787,17 @@ function VTermView:_vtKeyEventEnd(char, before_len)
         -- 净增, appended=候选字≠所按键, 会被下面"组词写入"分支吞掉 → 第一次
         -- 选字不上字, 下次空格才连草稿一起发(带多余空格)、退格随之错乱。用户
         -- 实测「非 vterm 界面正常」证明引擎无问题, 只在本差分边界误判。
-        -- 判据: IME 活跃 + IME 提交键(空格或数字) + 净增字符数>1(候选是多个
-        -- 汉字; 自定义编码延续 k8sjk 的 8 只净增 1 个 ASCII 字符, 不误伤) +
-        -- 有未提交码。翻页(→/←)是 compose key 前面已 return; v 模式单空格走
-        -- vCommit 独立 return 不到这里 —— 均不误伤。
+        -- 判据: IME 活跃 + IME 提交键(空格或数字) + appended 含汉字(候选写入;
+        -- 自定义编码延续 k8sjk 的 8 只追加 ASCII, 不误伤) + 有未提交码。
+        -- ⚠ 不能用 net_chars>1: 码与候选等长±1 的选字(mmmm 4码→「莫名其妙呒」
+        -- 5字, 净增 1)会被误判组词中间态吞掉 → 第一次空格不上字, 第二次才全发
+        -- 带多余空格(2026-11-29 219 实测; mm→莫名其妙 2→4 净增 2 只是巧合命中)。
+        -- 翻页(→/←)是 compose key 前面已 return; v 模式单空格走 vCommit 独立
+        -- return 不到这里 —— 均不误伤。
         local is_commit_key = char == " " or (type(char) == "string" and #char == 1
             and char:byte() >= 48 and char:byte() <= 57) -- 空格 or 0-9 数字选字
-        local net_chars = after_len - before_len
-        local sep_commit = ime_active and is_commit_key and net_chars > 1
+        local sep_commit = ime_active and is_commit_key
+            and appended:match("[\228-\233]") ~= nil -- UTF-8 汉字首字节
             and before_len > self._vt_sent
         if norm_a ~= norm_c and not sep_commit then
             -- IME 组词写入: 光标在行中先回拉已提交行尾(组词区只认行尾)

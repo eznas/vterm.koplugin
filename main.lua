@@ -2854,6 +2854,32 @@ function VTermPlugin:_runSpaceSelectSuite()
         state("C2-AFTER-END")
         self._s2_sent = select(1, result())
     end)
+    -- case3: mmmm → 空格选字 → 莫名其妙呒 (4码→5字, 净增 1; 2026-11-29 用户实测
+    -- net_chars>1 旧守卫把它误判组词中间态吞掉 → 首次空格不上字)
+    at(0.3, function()
+        reset(); local v = self.view
+        for _ = 1, 4 do v:_bufAppend("m") end
+        for _ = 1, 4 do table.remove(v.charlist) end
+        v:_bufAppend("莫名其妙呒")
+        v:_vtKeyEventEnd(" ", 4)
+        self._s3_sent = select(1, result())
+    end)
+    -- case4: qq → 空格选字 → 去去 (2码→2字, 净增 0; 码与候选等长的边界)
+    at(0.3, function()
+        reset(); local v = self.view
+        v:_bufAppend("q"); v:_bufAppend("q")
+        table.remove(v.charlist); table.remove(v.charlist)
+        v:_bufAppend("去去")
+        v:_vtKeyEventEnd(" ", 2)
+        self._s4_sent = select(1, result())
+    end)
+    -- 对照 case5: 自定义编码延续 k8sjk 的 8 (净增 1 个 ASCII, 必须不误放行)
+    at(0.3, function()
+        reset(); local v = self.view
+        v:_bufAppend("k"); v:_bufAppend("8"); v:_bufAppend("s")
+        v:_vtKeyEventEnd("8", 2) -- appended="8" 无汉字 → 组词中间态, sent 不动
+        self._s5_sent = select(1, result())
+    end)
     local check_id = 0
     local function check(name, fn)
         check_id = check_id + 1
@@ -2867,6 +2893,18 @@ function VTermPlugin:_runSpaceSelectSuite()
         local sent, len, tail = self._s1_sent, self._s1_len, self._s1_tail
         assert(sent == 4 and len == 4 and tail == "", "sent=" .. tostring(sent) .. " len=" .. tostring(len) .. " tail=" .. tostring(tail))
         return "sent=4"
+    end)
+    check("S3 净增1(4码5字)首次空格提交", function()
+        assert(self._s3_sent == 5, "sent 应为 5, 实为 " .. tostring(self._s3_sent))
+        return "sent=5"
+    end)
+    check("S4 净增0(码候选等长)首次空格提交", function()
+        assert(self._s4_sent == 2, "sent 应为 2, 实为 " .. tostring(self._s4_sent))
+        return "sent=2"
+    end)
+    check("S5 ASCII 码延续不放行", function()
+        assert(self._s5_sent == 0, "sent 应保持 0, 实为 " .. tostring(self._s5_sent))
+        return "sent=0"
     end)
     check("S2 数字选字净增提交", function()
         -- 这是最后执行的一次 case(case3 之后), 需重跑 case2 才拿得到值 —— 改在 case2 后立刻存快照

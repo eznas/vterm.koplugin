@@ -7,3 +7,6 @@ sessions.json
 *.on
 vimruntime.tgz
 known_hosts
+# 开发期自动化测试套件与取证产物: 只在源码树/模拟器跑, 不入库、不打进发布 zip
+vterm_autotest.lua
+frames_19/

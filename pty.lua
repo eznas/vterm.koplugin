@@ -328,7 +328,11 @@ function PTY:read()
                     -- 学习提示符显示宽度(合成重绘的换行定位基准): 取块内
                     -- 最后一行并剥掉转义序列(如行尾 ESC[6n), ASCII 字节数=列数
                     local last = raw:match("([^\n]*)$") or ""
-                    last = last:gsub("\27%[[%d;]*[A-Za-z]", "")
+                    -- CSI 可带私有参数前缀(\27[?2004h bracketed-paste 等): 一并剥掉,
+                    -- 否则 ?2004h 的 7 字节被算进提示符宽度 → 合成重绘把命令推到
+                    -- 提示符后 N 列(用户报「命令和盘符隔一大段空格」真因, 模拟器
+                    -- bash readline 开 bracketed-paste 才暴露)。
+                    last = last:gsub("\27%[[%d;?]*[A-Za-z]", "")
                     if #last > 0 and #last < 200 then self.prompt_cols = #last end
                     tracef("PV raw=%q last=%q pw=%s",
                         raw:sub(1, 40), last, tostring(#last))

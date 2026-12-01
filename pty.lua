@@ -117,7 +117,8 @@ function PTY.new()
     self.shadow = {}             -- 影子行字符(1..n, 与网格渲染一致)
     self.scur = 0                -- 影子光标(光标前字符数, 0..n)
     self.synth = ""              -- 待发合成重绘字节
-    self.hist_mode = false       -- 保留字段(旧版历史编辑态, 现全部数据驱动)    self.cr_pending = false      -- 回车已发等 \n 回显(期间抑制尾行重印)
+    self.hist_mode = false       -- 保留字段(旧版历史编辑态, 现全部数据驱动)
+    self.cr_pending = false      -- 回车已发等 \n 回显(期间抑制尾行重印)
     return self
 end
 

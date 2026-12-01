@@ -869,6 +869,21 @@ function VTermPlugin:_setBtnGray(btn, on)
         or Blitbuffer.COLOR_WHITE
 end
 
+-- 终端 IO 状态机挂到 view: 新建会话与 dialog 重建(_reattachVTerm)共用一处。
+-- vt/screen/pty/scrollback + 写入回读/尺寸同步回调 —— 漏挂任一项都是
+-- "触摸鼠标失效/输入无回显/行数不同步"类真机 bug 的来源(注释里反复强调过)。
+function VTermPlugin:_wireViewIO(view)
+    view._vt_plugin = self -- Ctrl 挂起等跨实例状态存插件单例
+    view.vt = self.vt
+    view.screen = self.screen
+    view.vt_lib = self.vt_lib
+    view.pty = self.pty -- ⚠️漏挂会让触摸鼠标失效(_mouseActive 读 pty.mouse_* 恒 nil)
+    view._vt_sb = self._vt_sb
+    view._vt_write = function(data) self:_ptyWriteRoundtrip(data) end
+    -- 布局切换(条带高度变化)引发 rows 变化时, 视图回调同步网格/PTY 尺寸
+    view._vt_resize_cb = function() self:_applyTerminalSize() end
+end
+
 function VTermPlugin:startTerminal(session, opts)
     session = session or { type = "local" }
 
@@ -1024,7 +1039,6 @@ function VTermPlugin:startTerminal(session, opts)
     local view = self.dialog._input_widget
     self.view = view
     view._vt_local = (session.type ~= "ssh") -- 本地会话需适配 busybox vi 字节级退格
-    view._vt_plugin = self -- Ctrl 挂起等跨实例状态存插件单例
 
     -- 切键盘布局(中/日/英)白屏根治(2026-11-21): 原生 setKeyboardLayout 在键盘
     -- 行数变化时经 onKeyboardHeightChanged=InputDialog:reinit 原地重建 _input_widget,
@@ -1067,9 +1081,6 @@ function VTermPlugin:startTerminal(session, opts)
     local vt, screen = VTermFFI.newTerminal(self.vt_lib, view.rows, view.cols)
     self.vt = vt
     self.screen = screen
-    view.vt = vt
-    view.screen = screen
-    view.vt_lib = self.vt_lib
 
     -- 5. 挂接 damage 脏矩形与光标更新
     self._damage_cb = ffi.cast("damage_flat_fn", function(start_row, end_row, start_col, end_col, user)
@@ -1099,7 +1110,6 @@ function VTermPlugin:startTerminal(session, opts)
     -- 对象挂 self 上: dialog 重建后 _reattachVTerm 原样重挂(cols 不变, 栈不受行数影响)。
     self._vt_sb = Scrollback.new(self.vt_lib, vt, screen, view.rows, view.cols,
         G_reader_settings:readSetting("vterm_sb_lines")):install()
-    view._vt_sb = self._vt_sb
 
     -- 6. 派生 PTY 子进程
     local cur_path = os.getenv("PATH") or "/bin:/usr/bin"
@@ -1205,12 +1215,8 @@ function VTermPlugin:startTerminal(session, opts)
         UIManager:scheduleIn(0.1, injectWhenReady)
     end
 
-    -- PTY 写入 + 立即回读刷新闭环(逻辑在 _ptyWriteRoundtrip, 重建后 reattach 重挂)
-    view._vt_write = function(data)
-        self:_ptyWriteRoundtrip(data)
-    end
-    -- 布局切换(条带高度变化)引发 rows 变化时, 视图回调同步网格/PTY 尺寸
-    view._vt_resize_cb = function() self:_applyTerminalSize() end
+    -- 终端 IO 状态机挂到 view(与 dialog 重建路径共用 _wireViewIO)
+    self:_wireViewIO(view)
     self._vt_grid_dims = { rows = view.rows, cols = view.cols }
 
     -- 7. 显示终端对话框并唤起键盘
@@ -1413,28 +1419,6 @@ function VTermPlugin:_suiteLog(s)
     if f then f:write(s, "\n") f:close() end
     -- 真机一次性测试开关: 任一 suite 收尾即撤掉, 下次启动恢复正常
     if s:find("SUITE DONE", 1, true) then os.remove(self.path .. "/imetest.on") end
-end
-
--- 收键盘后清残影: fullscreen 布局用不画像素的 VerticalSpan 给键盘占位,
--- VK close 后 bb 上键盘像素没有任何 widget 覆盖重画(VK 自己的 setDirty
--- 挂在已出栈 widget 上, 不触发重绘) → 屏上键盘残影原样留着。
--- 手动把键盘区域刷成背景色, 再按 region 排一次刷新。
-function VTermPlugin:_paintOutKeyboard(v)
-    return pcall(function()
-        local kb = v and v.keyboard
-        if not kb then return end
-        local ksz = kb.getSize and kb:getSize()
-        if not ksz or not ksz.h or ksz.h <= 0 then return end
-        local Screen = Device.screen
-        local d = Geom:new{
-            x = 0,
-            y = Screen:getHeight() - ksz.h,
-            w = Screen:getWidth(),
-            h = ksz.h,
-        }
-        Screen.bb:paintRect(d.x, d.y, d.w, d.h, Blitbuffer.COLOR_WHITE)
-        UIManager:setDirty(nil, "ui", d)
-    end)
 end
 
 -- PTY 写入 + 立即回读刷新闭环(由 view 的输入提交规则触发)
@@ -1787,21 +1771,13 @@ function VTermPlugin:_reattachVTerm()
     self.view = view
     view._vt_local = (old and old._vt_local) or true
     view._vt_collapsed = not dlg.keyboard_visible
-    view._vt_plugin = self -- Ctrl 挂起等跨实例状态存插件单例
 
     -- 按钮引用重抓(ButtonTable 重建了, 旧引用是死按钮)
     self:_bindViewButtons(view, dlg)
     self:_setupArrowHoldRepeat()
 
     -- 终端状态机与 IO 闭环挂到新 view(仍是同一个 vt/screen/PTY/scrollback)
-    view.vt = self.vt
-    view.screen = self.screen
-    view.vt_lib = self.vt_lib
-    view.pty = self.pty -- ⚠️漏挂会让触摸鼠标失效(_mouseActive 读 pty.mouse_* 恒 nil)
-    view._vt_write = function(data) self:_ptyWriteRoundtrip(data) end
-    -- 布局切换(条带高度变化)引发 rows 变化时, 视图回调同步网格/PTY 尺寸
-    view._vt_resize_cb = function() self:_applyTerminalSize() end
-    view._vt_sb = self._vt_sb
+    self:_wireViewIO(view)
     view._vt_sb_mode = (old and old._vt_sb_mode) or false
     -- Ctrl 挂起状态已迁到插件单例(self._vt_ctrl_pending), view 侧经 _vt_plugin 读写
     view._vt_shift_mode = (old and (old._vt_shift_mode or (old.keyboard and old.keyboard.shiftmode))) or false
@@ -1836,12 +1812,8 @@ function VTermPlugin:_reattachVTerm()
             if cont and cont[1] == view and cont.dimen then
                 cont.dimen.h = cont.dimen.h + view._vt_extra_h
             end
-            -- 与 view.init 同公式 + 收起手术的 extra(原按钮栏空间并入网格):
-            -- 框架高+extra - 条带 - 上内边距, 末行不留空行
-            local fh = (view.dimen and view.dimen.h) or (view.height + 2 * (view._inner_off or 0))
-            view.avail_rows_h = math.max(view.bar_h,
-                fh + (view._vt_extra_h or 0) - view.bar_h - (view._inner_off or 0))
-            view.rows = math.max(3, math.floor(view.avail_rows_h / view.cell_h))
+            -- 收起手术: 原按钮栏空间并入网格(公式与 init/条带收放共用)
+            view:_vtRecomputeRows(view._vt_extra_h)
             -- ⚠️ VerticalGroup 的 _size/_offsets 是布局缓存, 结构变更后必须
             -- resetLayout, 否则 paintTo 用旧 offsets → 条目错位 → 51 行 nil 崩。
             vg:resetLayout()

@@ -48,6 +48,15 @@ local ARROW_MAP = {
 }
 local ARROW_AXES = { "north", "south", "east", "west", "up", "down", "right", "left" }
 
+-- 引擎活实例的直通字符 + 拼音码(组词中才有效; v 模式/无引擎返回空)。
+-- 三处消费(提交前快照/条带草稿/preedit 覆盖)共用同一表达式, 避免抄三份漂移。
+local function liveImeCode()
+    local IME = package.loaded["ui/data/keyboardlayouts/generic_ime"]
+    local live = IME and IME._live
+    if not live or live.v_text then return "", nil end
+    return live._literal or "", live.imebar_code
+end
+
 -- 行中光标回拉到已提交行尾(组词/行尾追加前): 复用两处(_vtKeyEventEnd 的
 -- IME 组词写入与行尾提交路径)。pos>clin 表示已在行尾, 无需发键。
 local function pullToLineTail(view, pos, clin)
@@ -112,6 +121,19 @@ function VTermView:getSize()
         sz.h = sz.h + self._vt_extra_h
     end
     return sz
+end
+
+-- 网格行数统一公式(init / 条带收放 / 键盘收起手术三处共用, 曾各抄一份):
+-- 框架高(+extra) - 条带 - 上内边距; 末行与条带/键盘之间不留空行。
+-- 返回 rows 是否变化(调用方负责 vterm_set_size + pty winsize 同步)。
+function VTermView:_vtRecomputeRows(extra_h)
+    local off = self._inner_off or 0
+    local bar_h = self.bar_h or 0
+    local frame_h = (self.dimen and self.dimen.h) or (self.height + 2 * off)
+    self.avail_rows_h = math.max(bar_h, frame_h + (extra_h or 0) - bar_h - off)
+    local old_rows = self.rows
+    self.rows = math.max(3, math.floor(self.avail_rows_h / self.cell_h))
+    return self.rows ~= old_rows
 end
 
 function VTermView:init()
@@ -204,9 +226,7 @@ function VTermView:init()
     -- 旧公式 height-bar_h 少算了一个 off(框架底比内容底低 off), 末行与条带/键盘
     -- 之间总空出约一行(用户报「光标和软键盘间总有 1 行空白」)。
     self._inner_off = (self.margin or 0) + (self.bordersize or 0) + (self.padding or 0)
-    local frame_h = (self.dimen and self.dimen.h) or (self.height + 2 * self._inner_off)
-    self.avail_rows_h = math.max(self.bar_h, frame_h - self.bar_h - self._inner_off)
-    self.rows = math.max(3, math.floor(self.avail_rows_h / self.cell_h))
+    self:_vtRecomputeRows()
 
     self._cell_tmp = ffi.new("VTermScreenCell")
     self._pos_tmp = ffi.new("VTermPos")
@@ -236,6 +256,7 @@ end
 function VTermView:_vt_tryImebar()
     local api = package.loaded["imebar_api"]
     if not api then return end
+    if self._vt_imebar_active then return end -- 已接管: 重复调用不再叠重试定时器
     if (self.bar_h or 0) <= 0 then return end -- EN 直通布局无条带
     if type(api.registerAnchor) ~= "function" and type(api.mountExternal) ~= "function" then return end
     if type(api.isEnabled) == "function" then
@@ -243,7 +264,6 @@ function VTermView:_vt_tryImebar()
         if ok and not on then return end -- 装了解但禁用: 本次终端不重试, 重新打开生效
     end
     self._vt_imebar_want = true
-    self._vt_imebar_retry = 0
     -- 真机启动时 UIManager:nextTick 可能还没跑起来就丢了 → want 一直挂着、
     -- mount 从不执行(A1 active=nil)。用 scheduleIn 兜底(比 nextTick 可靠),
     -- 多次重试直到 dimen 就绪/插件加载完。
@@ -377,15 +397,12 @@ function VTermView:_vt_mountImebarWidget()
         -- 进终端时 imebar 的 bar 还没 ready, mountExternal 返回 false, 若据此不置
         -- active, vterm 就一直画自绘条带 + imebar 后来又显示 = 看不到候选/重叠。
         -- 活锚点注册成功后 imebar 自己会在 ready 后显示, 宿主只需让出自绘条带。
-        if registered then
-            -- 尽力再静态 mount 一次(让当前键盘立刻显示), 失败也无妨(锚点会兜底)
-            if type(api.mountExternal) == "function" then
-                pcall(api.mountExternal, kb, rect)
-            end
-            self._vt_imebar_want = nil
-            self._vt_imebar_active = true
-            self._vt_imebar_retry = 0
+        -- 尽力再静态 mount 一次(让当前键盘立刻显示), 失败也无妨(锚点会兜底)
+        if type(api.mountExternal) == "function" then
+            pcall(api.mountExternal, kb, rect)
         end
+        self._vt_imebar_want = nil
+        self._vt_imebar_active = true
         return
     end
     -- 旧版 imebar(无活锚点 API): 静态挂载。矩形是一次性快照, 键盘重建/
@@ -422,23 +439,17 @@ end
 -- 辣条增强模式把拼音码 raw 写进输入框草稿且不发 PTY —— 终端网格与条带候选
 -- 都不含码,这里从引擎活实例取码补显,与辣条「码实时显输入框」信息一致。
 function VTermView:_vtBarDraftText()
-    local ime_text = self._vt_imebar_active and (self._vt_imebar_text or "")
-    if not ime_text then
-        return table.concat(self.charlist, "", self._vt_sent + 1, #self.charlist)
+    if self._vt_imebar_active then
+        -- 辣条增强模式把拼音码 raw 写进输入框草稿且不发 PTY —— 终端网格与条带
+        -- 候选都不含码, 这里从引擎活实例取码补显(与辣条「码实时显输入框」一致)。
+        -- 直通字符(大写首字母/未映射符号)不进码桶, 引擎记在 _literal, 须拼上,
+        -- 否则预览缺字符(vterm 打 "Test": T 隐形, 只显 est)。
+        local lit, code = liveImeCode()
+        if not code or code == "" then return lit end
+        return lit .. code
+        -- (返回前不截尾: 调用方条带 TextWidget 自带宽度截断; preedit 路径单独截)
     end
-    local IME = package.loaded["ui/data/keyboardlayouts/generic_ime"]
-    local live = IME and IME._live
-    -- 直通字符(大写首字母/未映射符号)不进引擎码桶, 引擎记在 _literal; 不拼上
-    -- 则预览缺字符(vterm 打 "Test": T 隐形, 只显 est)
-    local lit = (live and not live.v_text and live._literal) or ""
-    local code = (live and not live.v_text and live.imebar_code) or nil
-    if not code or code == "" then
-        if lit ~= "" then return lit .. ime_text end
-        return ime_text
-    end
-    if ime_text ~= "" then return lit .. code .. " " .. ime_text end
-    return lit .. code -- 组合中无候选(自定义码前缀)时也显码
-    -- (返回前不截尾: 调用方条带 TextWidget 自带宽度截断; preedit 路径单独截)
+    return table.concat(self.charlist, "", self._vt_sent + 1, #self.charlist)
 end
 
 -- 条带按布局自适应: IME 布局保留全高(组词/候选唯一绘制处), 直通布局归零。
@@ -447,11 +458,7 @@ function VTermView:_vt_setBarVisible(visible)
     local target = visible and (self.bar_h_full or 0) or 0
     if (self.bar_h or 0) == target then return false end
     self.bar_h = target
-    local old_rows = self.rows
-    -- 与 init 同公式: 框架高 - 条带 - 上内边距(见 init 注释)
-    local frame_h = (self.dimen and self.dimen.h) or (self.height + 2 * (self._inner_off or 0))
-    self.avail_rows_h = math.max(self.bar_h, frame_h - self.bar_h - (self._inner_off or 0))
-    self.rows = math.max(3, math.floor(self.avail_rows_h / self.cell_h))
+    local rows_changed = self:_vtRecomputeRows()
     self:refreshInputBar()
     -- 条带收放必须显式刷掉旧像素: rows 未变时 _applyTerminalSize 早退、
     -- refreshInputBar 在 bar_h<=0 短路——旧条带+候选浮层无人重绘, 残影
@@ -464,7 +471,7 @@ function VTermView:_vt_setBarVisible(visible)
             h = self.dimen.h + 2 * (self._inner_off or 0),
         })
     end
-    return self.rows ~= old_rows
+    return rows_changed
 end
 
 -- 布局切换善后: stock KOReader 在 🌐 切到非 IME 布局(如 en)时不会摘除
@@ -605,36 +612,6 @@ function VTermView:_mouseSend(btn, pressed, cell)
     end
 end
 
--- ANSI 16 色的近似亮度(xterm 默认色板, e-ink 灰阶映射用)
-local _ANSI16_LUM = { 0, 61, 121, 182, 22, 84, 143, 205, 85, 76, 149, 226, 28, 104, 178, 255 }
-local _CUBE_LV = { 0, 95, 135, 175, 215, 255 }
-
--- indexed 色 → 亮度(xterm 256 色板: 0-15 标准, 16-231 6x6x6 立方, 232-255 灰阶)
-local function indexedLum(idx)
-    if idx >= 232 and idx <= 255 then
-        return 8 + (idx - 232) * 10
-    elseif idx < 16 then
-        return _ANSI16_LUM[idx] or 0
-    end
-    local i = idx - 16
-    local lv = _CUBE_LV
-    return math.floor((lv[math.floor(i / 36) + 1] * 30
-        + lv[math.floor((i % 36) / 6) + 1] * 59
-        + lv[i % 6 + 1] * 11) / 100)
-end
-
--- Color8(灰阶)按亮度 memo: 整屏重绘里每个非默认背景格都会调 _cellBgGray,
--- 亮度只有 0-255 共 256 种(+ 深色 indexed 重映射的 180), 缓存后零逐格 cdata 分配。
-local _gray_cache = {}
-local function gray(lum)
-    local c = _gray_cache[lum]
-    if not c then
-        c = Blitbuffer.Color8(lum)
-        _gray_cache[lum] = c
-    end
-    return c
-end
-
 -- cell 背景色 → e-ink 灰阶 Color8。
 -- **2026-11-21 用户定调两步走**: ①背景渲染停用 —— tmux/pi 等应用的灰背景
 -- (状态行/面板/高亮/bce 填充)在墨水屏上全是噪音; ②但 vim VISUAL 触摸选区
@@ -644,15 +621,45 @@ end
 -- ②termux 彩色输出行尾 bce 擦除填深色 bg 空白格, 恢复主屏后成洗不掉的
 -- 灰块(灰在 fb 里, full 刷新如实重刷); ③VTermScreenCell 无 s 成员, 字符在
 -- chars[] uint32 码点数组(空格=32, 空=0), FFI 结构上访问 .s 直接崩溃。
-function VTermView:_cellBgGray(cell)
+-- 选区灰 168 向白挪 1/3 → 197(用户定调"调浅1/3", 真机目视偏深)是常量,
+-- 直接给最终值, 不再逐格换算 256 色板(整屏重绘每格都要过这里)。
+local _SELECTION_GRAY
+local function selectionGray(cell)
     local bg = cell.bg
-    if not bg then return nil end
-    if bit.band(bg.type, 0x01) == 0x01 and bg.indexed.idx == 248 then
-        -- 选区灰 168 向白挪 1/3 → 197(用户定调"调浅1/3", 真机目视偏深)
-        local lum = indexedLum(248)
-        return gray(lum + math.floor((255 - lum) / 3))
+    if bg and bit.band(bg.type, 0x01) == 0x01 and bg.indexed.idx == 248 then
+        _SELECTION_GRAY = _SELECTION_GRAY or Blitbuffer.Color8(197)
+        return _SELECTION_GRAY
     end
     return nil
+end
+
+-- 单格绘制(背景→字形): scrollback 快照行与 libvterm 实时格字段布局一致
+-- (width/chars[0]/attrs/bg), 两条渲染路径共用一份循环, 不再各抄一遍。
+-- 返回该格占的列数(宽字符 2, 其余 1)。
+local function drawCell(bb, view, cell, gx, gy, r, c, cell_w, cell_h, baseline)
+    local w = tonumber(cell.width) or 1
+    local codepoint = cell.chars[0]
+    local bgc = selectionGray(cell)
+    if not bgc and cell.attrs.reverse == 1 then
+        bgc = Blitbuffer.COLOR_BLACK
+    end
+    if bgc then
+        bb:paintRect(gx + c * cell_w, gy + r * cell_h,
+            (w > 0 and w or 1) * cell_w, cell_h, bgc)
+    end
+    if w > 0 and codepoint ~= 0 and codepoint ~= 0xFFFFFFFF then
+        local face = (w == 2) and view.face_cjk or view.face_mono
+        local glyph = RenderText:getGlyph(face, codepoint, cell.attrs.bold == 1)
+        if glyph and glyph.bb then
+            local fg = (cell.attrs.reverse == 1) and Blitbuffer.COLOR_WHITE
+                or Blitbuffer.COLOR_BLACK
+            bb:colorblitFrom(glyph.bb,
+                gx + c * cell_w + glyph.l, gy + r * cell_h + baseline - glyph.t,
+                0, 0, glyph.bb:getWidth(), glyph.bb:getHeight(), fg)
+        end
+        return w
+    end
+    return 1
 end
 
 -- 防止点击终端画布时原生 InputText 移动单行光标;
@@ -762,10 +769,8 @@ function VTermView:_wrapImeFunc()
         -- 抓当前码, 提交置 hold 时用它让 paintTo 继续画码(bb 任何来源的
         -- 重绘都不闪"回删")。
         do
-            local IME = package.loaded["ui/data/keyboardlayouts/generic_ime"]
-            local live = IME and IME._live
-            ib._vt_pe_code_key = (live and not live.v_text
-                and ((live._literal or "") .. (live.imebar_code or ""))) or ""
+            local lit, code = liveImeCode()
+            ib._vt_pe_code_key = lit .. (code or "")
         end
         local before_len = #ib.charlist
         ime_add(ib, char, orig_char)
@@ -780,6 +785,62 @@ function VTermView:_wrapImeFunc()
             ib:refreshInputBar()
         end
     end
+end
+
+-- 行尾提交公共尾(键盘事件收口 _vtKeyEventEnd 与触摸选字 _vtCommitDraft 共用;
+-- 触摸选字绕过事件边界, 曾把这一整段复制一份, 两份逐字同步维护)。
+-- 光标先回拉到已提交行尾, 记账后逐字符发 PTY, 再处理无缝 preedit/补刷。
+function VTermView:_vtCommitTail(tail, after_len, pos, clin)
+    local ls = self._vt_line_start or 0
+    pullToLineTail(self, pos, clin)
+    self._vt_sent = after_len
+    if tail:find("\n", 1, true) or tail:find("\r", 1, true) then
+        self._vt_bar_line = nil      -- 回车: 本行结束, 清空中文镜像
+        self._vt_line_start = after_len -- 新行起点
+        self.charpos = 1             -- 新行行首(防上一事件残留行中位置误判插入)
+    else
+        self._vt_bar_line = (self._vt_bar_line or "") .. tail
+        self.charpos = after_len - ls + 1 -- 行尾追加: 光标复位到行尾(同上)
+    end
+    -- 逐字符发送: 真机探针实证整串多字节一次 write 时, 真机 bash(系统
+    -- busybox 1.28 的 readline, 非 UTF-8 locale)会把首字符拆成坏字节回显
+    -- (嗯→å??); 逐字符 write+回显时 readline 整行重印、字节原样(真实
+    -- 终端逐键等效)。_ctrlWrite 单字符粒度仍受 Ctrl 修饰语义约束。
+    local cur_col0 = self:_vtCursorCol()
+    for _, ch in ipairs(util.splitToChars(tail)) do
+        self:_ctrlWrite(ch)
+    end
+    -- 直通字符已随 tail 发出: 清引擎 _literal。否则残留直通字(典型=空格,
+    -- 0x20 在引擎直通记录范围内)被 paintTo 的 preedit 覆盖画成隐形字,
+    -- 光标块画在 cur_x+宽度 = 右移 1 格(219 实测「你好+2 间隙」: pe=" "
+    -- 宽=17px=1 格, 格子全对、唯独光标块错位; 退格不触及引擎故 +1 恒定)。
+    -- preedit 只该有未发草稿, 已发送内容以远端回显为准。
+    local IME = package.loaded["ui/data/keyboardlayouts/generic_ime"]
+    if IME and IME._live then IME._live._literal = nil end
+    -- preedit 无缝提交(2026-11-28 用户报 SSH 会话「nihao 回删再上屏」):
+    -- 提交后暂不清光标行的 preedit 标脏 —— 拼音码继续显示, 等远端回显的
+    -- damage 到达(同一次刷新里码被「你好」覆盖 = 无缝替换)。清码与回显
+    -- 分两次刷 = 视觉回删, SSH 延迟波动决定合并与否(字节流取证: 异常
+    -- 两次零 PTY 字节, 被删的是本地画的 preedit)。2s 超时兜底(实测 SSH 回显
+    -- 52ms~843ms 波动, 0.5s 曾被慢回显越过=回删复发; 远端不回显/断线时
+    -- 残影 2s 后仍清)。仅提交含汉字时启用, 回车换行直接刷。
+    -- ⚠ 回显先行判定(2026-11-29): _ctrlWrite 的 write-roundtrip 会同步处理
+    -- 回显(本地会话实锤: RX damage 11.941 早于 HOLD set 11.943) —— 回显已
+    -- 落格时 hold 前提不成立, 只会把过期码快照画在已更新的「你好」上直到
+    -- 2s 超时(「你好nihao」闪现)。光标已前进=回显已覆盖 → 跳过 hold。
+    if self._vt_imebar_active and tail:find("\r", 1, true) == nil
+        and tail:find("\n", 1, true) == nil and tail:match("[\228-\233]")
+        and (self:_vtCursorCol() or 0) <= (cur_col0 or 0) then
+        self:_vtHoldPreedit()
+    end
+    -- 上字(含汉字提交)后延迟补刷一帧(见 _vtScheduleBandWash)
+    if self._vt_imebar_active and tail:match("[\228-\233]")
+        and tail:find("\r", 1, true) == nil then
+        self:_vtScheduleBandWash()
+    end
+    -- 提交即刷条带: 净零提交(无候选预览可删)时本事件无缓冲改动, 不补刷则
+    -- 条带残留上一帧的组词草稿(选中字已发送却仍显示)
+    self:refreshInputBar()
 end
 
 -- 键盘事件收口的提交判定(详见上方分层注释)
@@ -868,60 +929,11 @@ function VTermView:_vtKeyEventEnd(char, before_len)
     end
     -- 只在 IME 布局生效: EN 直通布局里字母就是真实输入, 逐键必须立刻发
     -- (曾误拦 → 英文打字整串不显示, 只有按空格/回车才吐出来)
-    local wadd = rawget(self, "addChars")
-    if type(wadd) == "table" and wadd._vt_ime_active and is_compose_key(char) then
+    if ime_active and is_compose_key(char) then
         return
     end
     local pos = pre_pos or clin + 1
-    pullToLineTail(self, pos, clin)
-    self._vt_sent = after_len
-    if tail:find("\n", 1, true) or tail:find("\r", 1, true) then
-        self._vt_bar_line = nil      -- 回车: 本行结束, 清空中文镜像
-        self._vt_line_start = after_len -- 新行起点
-        self.charpos = 1             -- 新行行首(防上一事件残留行中位置误判插入)
-    else
-        self._vt_bar_line = (self._vt_bar_line or "") .. tail
-        self.charpos = after_len - ls + 1 -- 行尾追加: 光标复位到行尾(同上)
-    end
-    -- 逐字符发送: 真机探针实证整串多字节一次 write 时, 真机 bash(系统
-    -- busybox 1.28 的 readline, 非 UTF-8 locale)会把首字符拆成坏字节回显
-    -- (嗯→å??); 逐字符 write+回显时 readline 整行重印、字节原样(真实
-    -- 终端逐键等效)。_ctrlWrite 单字符粒度仍受 Ctrl 修饰语义约束。
-    local cur_col0 = self:_vtCursorCol()
-    for _, ch in ipairs(util.splitToChars(tail)) do
-        self:_ctrlWrite(ch)
-    end
-    -- 直通字符已随 tail 发出: 清引擎 _literal。否则残留直通字(典型=空格,
-    -- 0x20 在引擎直通记录范围内)被 paintTo 的 preedit 覆盖画成隐形字,
-    -- 光标块画在 cur_x+宽度 = 右移 1 格(219 实测「你好+2 间隙」: pe=" "
-    -- 宽=17px=1 格, 格子全对、唯独光标块错位; 退格不触及引擎故 +1 恒定)。
-    -- preedit 只该有未发草稿, 已发送内容以远端回显为准。
-    local IME = package.loaded["ui/data/keyboardlayouts/generic_ime"]
-    if IME and IME._live then IME._live._literal = nil end
-    -- preedit 无缝提交(2026-11-28 用户报 SSH 会话「nihao 回删再上屏」):
-    -- 提交后暂不清光标行的 preedit 标脏 —— 拼音码继续显示, 等远端回显的
-    -- damage 到达(同一次刷新里码被「你好」覆盖 = 无缝替换)。清码与回显
-    -- 分两次刷 = 视觉回删, SSH 延迟波动决定合并与否(字节流取证: 异常
-    -- 两次零 PTY 字节, 被删的是本地画的 preedit)。2s 超时兜底(实测 SSH 回显
-    -- 52ms~843ms 波动, 0.5s 曾被慢回显越过=回删复发; 远端不回显/断线时
-    -- 残影 2s 后仍清)。仅提交含汉字时启用, 回车换行直接刷。
-    -- ⚠ 回显先行判定(2026-11-29): _ctrlWrite 的 write-roundtrip 会同步处理
-    -- 回显(本地会话实锤: RX damage 11.941 早于 HOLD set 11.943) —— 回显已
-    -- 落格时 hold 前提不成立, 只会把过期码快照画在已更新的「你好」上直到
-    -- 2s 超时(「你好nihao」闪现)。光标已前进=回显已覆盖 → 跳过 hold。
-    if self._vt_imebar_active and tail:find("\r", 1, true) == nil
-        and tail:find("\n", 1, true) == nil and tail:match("[\228-\233]")
-        and (self:_vtCursorCol() or 0) <= (cur_col0 or 0) then
-        self:_vtHoldPreedit()
-    end
-    -- 上字(含汉字提交)后延迟补刷一帧(见 _vtScheduleBandWash)
-    if self._vt_imebar_active and tail:match("[\228-\233]")
-        and tail:find("\r", 1, true) == nil then
-        self:_vtScheduleBandWash()
-    end
-    -- 提交即刷条带: 净零提交(无候选预览可删)时本事件无缓冲改动, 不补刷则
-    -- 条带残留上一帧的组词草稿(选中字已发送却仍显示)
-    self:refreshInputBar()
+    self:_vtCommitTail(tail, after_len, pos, clin)
 end
 
 -- libvterm 光标列(0-based); 未挂 vt 返回 nil。提交路径判回显先行用。
@@ -933,19 +945,9 @@ function VTermView:_vtCursorCol()
     return p.col
 end
 
--- 保持 preedit 显示直到远端回显覆盖它(见 _vtKeyEventEnd 提交段注释)。
+-- 保持 preedit 显示直到远端回显覆盖它(见 _vtCommitTail 注释)。
 -- 记录当前光标行屏幕 y; queueDirty 收到覆盖该行的标脏(回显 damage)即解除;
 -- 2s 超时兜底强制清(实测回显最慢 843ms, 0.5s 会被越过)。
-local function holdlog(view, msg)
-    local ok_t, time = pcall(require, "ui/time")
-    local us = ok_t and time and time.realtime and time.realtime() or 0
-    local f = io.open("/mnt/us/koreader/plugins/vterm.koplugin/hold_probe.log", "a")
-    if f then
-        f:write(string.format("[%s.%03d] ", os.date("%H:%M:%S"), math.floor(us / 1000) % 1000),
-            msg, string.char(10))
-        f:close()
-    end
-end
 function VTermView:_vtHoldPreedit()
     if not (self._vt_imebar_active and self.screen and self.vt_lib and self.vt) then return end
     local state = self.vt_lib.vterm_obtain_state(self.vt)
@@ -955,12 +957,10 @@ function VTermView:_vtHoldPreedit()
     if p.row < 0 or p.row >= self.rows then return end
     self._vt_pe_hold = self.dimen.y + (self._inner_off or 0) + p.row * self.cell_h
     self._vt_pe_snap = self._vt_pe_code_key -- 提交前码快照(paintTo hold 期间续画)
-    holdlog(self, "HOLD set y=" .. tostring(self._vt_pe_hold) .. " snap=" .. tostring(self._vt_pe_snap))
     UIManager:scheduleIn(2.0, function()
         if self._vt_pe_hold and self.dimen then
             self._vt_pe_hold = nil
             self._vt_pe_snap = nil -- 兜底强清: 快照一并作废
-            holdlog(self, "HOLD timeout-force")
             self:refreshInputBar()
         end
     end)
@@ -997,45 +997,16 @@ function VTermView:_vtCommitDraft()
         self:refreshInputBar()
         return
     end
-    local ls = self._vt_line_start or 0
     local tail = table.concat(self.charlist, "", self._vt_sent + 1, after_len)
     -- 组词中间态(尾 ']')不提交; 选字后 stack 已清空, 正常不会有 ']'
     if tail:sub(-1) == "]" then
         self:refreshInputBar()
         return
     end
+    local ls = self._vt_line_start or 0
     local pos = self.charpos or (after_len - ls + 1)
     local clin = (self._vt_sent or 0) - ls
-    pullToLineTail(self, pos, clin)
-    self._vt_sent = after_len
-    if tail:find("\n", 1, true) or tail:find("\r", 1, true) then
-        self._vt_bar_line = nil
-        self._vt_line_start = after_len
-        self.charpos = 1
-    else
-        self._vt_bar_line = (self._vt_bar_line or "") .. tail
-        self.charpos = after_len - ls + 1
-    end
-    local cur_col0 = self:_vtCursorCol()
-    for _, ch in ipairs(util.splitToChars(tail)) do
-        self:_ctrlWrite(ch)
-    end
-    -- 同 _vtKeyEventEnd: 已发送的直通字符清引擎 _literal(防隐形 pe 顶格)
-    local IME = package.loaded["ui/data/keyboardlayouts/generic_ime"]
-    if IME and IME._live then IME._live._literal = nil end
-    -- 触摸选字提交同样保持 preedit 无缝(与 _vtKeyEventEnd 提交段同理由);
-    -- 回显先行判定同 _vtKeyEventEnd(write-roundtrip 已落格则跳过 hold)
-    if self._vt_imebar_active and tail:find("\r", 1, true) == nil
-        and tail:find("\n", 1, true) == nil and tail:match("[\228-\233]")
-        and (self:_vtCursorCol() or 0) <= (cur_col0 or 0) then
-        self:_vtHoldPreedit()
-    end
-    -- 上字(含汉字提交)后延迟补刷一帧(见 _vtScheduleBandWash), 同 _vtKeyEventEnd
-    if self._vt_imebar_active and tail:match("[\228-\233]")
-        and tail:find("\r", 1, true) == nil then
-        self:_vtScheduleBandWash()
-    end
-    self:refreshInputBar()
+    self:_vtCommitTail(tail, after_len, pos, clin)
 end
 
 -- 合并式提交已由事件边界(_vtKeyEventEnd)取代, 见 _installInputBoundary 注释
@@ -1884,15 +1855,10 @@ end
 function VTermView:queueDirty(region)
     -- 回显 damage 到达 = 该行将被本次重绘覆盖 → 解除 preedit 保持
     -- (提交后码与回显字在同一行, 合并成一次无缝刷新)
-    if self._vt_pe_hold then
-        holdlog(self, string.format("QD hold_y=%s region y=%d h=%d w=%d",
-            tostring(self._vt_pe_hold), region.y, region.h, region.w))
-    end
     if self._vt_pe_hold and region.y + region.h > self._vt_pe_hold
         and region.y <= self._vt_pe_hold + (self.cell_h or 0) then
         self._vt_pe_hold = nil
         self._vt_pe_snap = nil -- 回显覆盖该行: 码已被汉字替换, 快照作废
-        holdlog(self, "HOLD clear-by-damage y=" .. tostring(region.y) .. " h=" .. tostring(region.h) .. " w=" .. tostring(region.w))
     end
     if self._vt_dirty then
         local d = self._vt_dirty
@@ -1906,13 +1872,13 @@ function VTermView:queueDirty(region)
         self._vt_dirty = Geom:new{ x = region.x, y = region.y, w = region.w, h = region.h }
     end
     if self._vt_refresh_pending then
-        -- 突发中: 每轮合并只延期一次(80→+100ms), 防饥饿(连续输出约 180ms 一刷)
+        -- 突发中: 每轮合并只延期一次(80→+100ms), 防饥饿(连续输出约 180ms 一刷)。
+        -- ⚠ _vt_extended 必须在延期时置 true —— 漏置等于每次脏区都重新延期,
+        -- 连续输出永远等不到 flush(标志名存实亡的旧补丁)。
         if not self._vt_extended and self._vt_refresh_fn then
+            self._vt_extended = true
             UIManager:unschedule(self._vt_refresh_fn)
-            self._vt_refresh_fn = nil
-            local fn = function() self:_vtFlush() end
-            self._vt_refresh_fn = fn
-            UIManager:scheduleIn(BURST_EXTRA, fn)
+            UIManager:scheduleIn(BURST_EXTRA, self._vt_refresh_fn)
         end
         return
     end
@@ -1963,18 +1929,6 @@ function VTermView:paintTo(bb, x, y)
     local bg_h = (self._vt_imebar_active and avail_h) or (avail_h + (self.bar_h or 0))
     bb:paintRect(gx, gy, gw, bg_h, Blitbuffer.COLOR_WHITE)
 
-    -- preedit 保持解除点: 本次重绘真正开始执行时才解除(回显已标 echo_seen),
-    -- 解除与覆盖严格同帧 —— 本次重绘画 cell("你好")同时码让位, 无缝替换。
-    -- 解除若放在 queueDirty(回显 damage 到达处), 与正式重绘之间隔着 80ms
-    -- 合并窗口, 空窗内任何重绘源(full 刷新/时钟)都会画出"码消失"的回删帧
-    -- (探针实锤: hold 生命周期正确而回删仍在)。
-    if self._vt_pe_hold and self._vt_pe_echo_seen then
-        self._vt_pe_hold = nil
-        self._vt_pe_snap = nil
-        self._vt_pe_echo_seen = nil
-        holdlog(self, "HOLD release-at-paint")
-    end
-
     local screen = self.screen
     local vt_lib = self.vt_lib
     local cell = self._cell_tmp
@@ -1987,83 +1941,17 @@ function VTermView:paintTo(bb, x, y)
         pos.row = r -- 共享 _pos_tmp: 翻看分支不用它, 实时分支每行必须重设
         -- 翻看历史时优先用 scrollback 的行快照(实时屏仍在 libvterm 里)
         local row_cells = self._vt_sb and self._vt_sb:rowCells(r)
-        if row_cells then
-            local c = 0
-            while c < self.cols do
-                local cell_r = row_cells[c]
-                local w = tonumber(cell_r.width) or 1
-                local codepoint = cell_r.chars[0]
-                -- 背景(选区灰度/反色)先画: 空格子(chars[0]=0)也画, 否则
-                -- vim VISUAL 选区延伸到行尾空白时高亮"看不出来"
-                local bgc = cell_r.bg and self:_cellBgGray(cell_r)
-                if not bgc and cell_r.attrs.reverse == 1 then
-                    bgc = Blitbuffer.COLOR_BLACK
-                end
-                if bgc then
-                    bb:paintRect(gx + c * cell_w, gy + r * cell_h,
-                        (w > 0 and w or 1) * cell_w, cell_h, bgc)
-                end
-                if w > 0 and codepoint ~= 0 and codepoint ~= 0xFFFFFFFF then
-                    local is_cjk = (w == 2)
-                    local face = is_cjk and self.face_cjk or self.face_mono
-                    local glyph = RenderText:getGlyph(face, codepoint, cell_r.attrs.bold == 1)
-                    local px = gx + c * cell_w
-                    local py = gy + r * cell_h + baseline
-                    local fg = (cell_r.attrs.reverse == 1) and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK
-                    if glyph and glyph.bb then
-                        bb:colorblitFrom(glyph.bb, px + glyph.l, py - glyph.t, 0, 0,
-                            glyph.bb:getWidth(), glyph.bb:getHeight(), fg)
-                    end
-                    c = c + w
-                else
-                    c = c + 1
-                end
-            end
-        else
-            local c = 0
-            while c < self.cols do
+        local c = 0
+        while c < self.cols do
+            local cell_r
+            if row_cells then
+                cell_r = row_cells[c]
+            else
                 pos.col = c
                 vt_lib.vterm_screen_get_cell(screen, pos, cell)
-                local w = tonumber(cell.width)
-                local codepoint = cell.chars[0]
-
-                -- 背景(选区灰度/反色)先画: 空格子也画(同 row_cells 分支)
-                local bgc = self:_cellBgGray(cell)
-                if not bgc and cell.attrs.reverse == 1 then
-                    bgc = Blitbuffer.COLOR_BLACK
-                end
-                if bgc then
-                    bb:paintRect(gx + c * cell_w, gy + r * cell_h,
-                        (w > 0 and w or 1) * cell_w, cell_h, bgc)
-                end
-
-                if w > 0 and codepoint ~= 0 and codepoint ~= 0xFFFFFFFF then
-                    local is_bold = (cell.attrs.bold == 1)
-                    local is_cjk = (w == 2)
-                    local face = is_cjk and self.face_cjk or self.face_mono
-                    local glyph = RenderText:getGlyph(face, codepoint, is_bold)
-
-                    local px = gx + c * cell_w
-                    local py = gy + r * cell_h + baseline
-
-                    local fg_color = (cell.attrs.reverse == 1) and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK
-
-                    if glyph and glyph.bb then
-                        bb:colorblitFrom(
-                            glyph.bb,
-                            px + glyph.l,
-                            py - glyph.t,
-                            0, 0,
-                            glyph.bb:getWidth(),
-                            glyph.bb:getHeight(),
-                            fg_color
-                        )
-                    end
-                    c = c + w
-                else
-                    c = c + 1
-                end
+                cell_r = cell
             end
+            c = c + drawCell(bb, self, cell_r, gx, gy, r, c, cell_w, cell_h, baseline)
         end
     end
 
@@ -2080,12 +1968,9 @@ function VTermView:paintTo(bb, x, y)
             -- 终端网格里看不到。把它作为预编辑覆盖画在光标处(输入窗口显拼音)，
             -- 候选字则由锚定 widget 画在下方条带 —— 两者分工与系统拼音一致。
             if self._vt_imebar_active then
-                local IME = package.loaded["ui/data/keyboardlayouts/generic_ime"]
-                local live = IME and IME._live
                 -- 直通字符(大写首字母/未映射符号)在引擎 _literal 里, 不进码桶;
                 -- 不拼上则 preedit 缺字符(vterm 打 "Test": T 隐形, 只显 est)
-                local lit = (live and not live.v_text and live._literal) or ""
-                local code = (live and not live.v_text and live.imebar_code) or nil
+                local lit, code = liveImeCode()
                 local pe = lit .. (code or "")
                 -- preedit 无缝提交: hold 期间码已被 separate 清空, 但屏幕必须
                 -- 继续显示提交前的码(bb 任何来源重绘都不闪"回删"), 直到远端
@@ -2118,15 +2003,14 @@ function VTermView:paintTo(bb, x, y)
     -- 候选字条: 高度严格 = bar_h(字体决定), 紧贴键盘上方(下沿=按钮栏顶, 与
     -- widget 模式 _vtImeBandRect 同一几何)。真机缝隙远大于模拟器, 居中会把字条
     -- 推到半空。仅 IME(zh)布局显示候选文字。
-    local band_bottom = self:_vtImeBandBottom()
-    local band_top = band_bottom - (self.bar_h or 0)
-    if self._vt_bar_visible == false then return end
-    if (self.bar_h or 0) <= 0 then return end -- 直通布局: 条带高度已归零
+    if self._vt_bar_visible == false or (self.bar_h or 0) <= 0 then return end
     -- 辣条 widget 本体模式：白底+细线+候选文字全部由 ImeBar widget 在锚定矩形
     -- 里绘制。这里必须整个退出（连白底/细线都不画）—— 否则与 widget 在完全
     -- 相同的矩形上双重绘制，还用 fast(A2) 与 ui 两种波形刷同一区域，是残影
-    -- 清不干净的根源。条带白底已由本函数开头的大背景(:1593)铺底，无空洞。
+    -- 清不干净的根源。条带白底已由本函数开头的大背景铺底，无空洞。
     if self._vt_imebar_active then return end
+    local band_bottom = self:_vtImeBandBottom()
+    local band_top = band_bottom - self.bar_h
     bb:paintRect(gx, band_top, gw, band_bottom - band_top, Blitbuffer.COLOR_WHITE)
     bb:paintRect(gx, band_top, gw, 2, Blitbuffer.COLOR_LIGHT_GRAY)
     -- 非 widget 模式(EN/原生回退)：仍画草稿条带。

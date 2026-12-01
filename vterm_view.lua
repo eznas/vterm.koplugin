@@ -271,6 +271,15 @@ end
 -- 内部居中，视觉上会紧贴上沿、下方一大片白(用户实测「靠上对齐」)。把整条缝隙
 -- 都归条带，字才在"网格→按钮栏"这一段里真正上下居中。找不到按钮栏(收键盘/
 -- 布局未定)退回 view 底。
+-- 视图随 dialog reinit 分叉后旧实例仍活着: 它的 anchor 回调/重试定时器可能被
+-- 查询, 或反过来注销掉新实例的全局 anchor。所有对外挂载/注销/矩形查询只认
+-- dialog._input_widget 当前指向的活实例(无 plugin/dialog 引用的测试桩不拦)。
+function VTermView:_vtIsLiveImeView()
+    local p = self._vt_plugin
+    local live = p and p.dialog and p.dialog._input_widget
+    return not live or live == self
+end
+
 function VTermView:_vtImeBandBottom()
     local p = self._vt_plugin
     local vg = p and p.dialog and p.dialog.vgroup
@@ -278,7 +287,15 @@ function VTermView:_vtImeBandBottom()
     local bottom = self.dimen.y + off + (self.avail_rows_h or (self.rows * self.cell_h))
         + (self.bar_h or 0) + off
     local kb = self.keyboard
-    local kb_y = kb and kb.dimen and kb.dimen.y
+    -- ⚠ setKeyboardLayout 每次都会 init()→addKeys 把 kb.dimen.y 重置成 0(要等下一次
+    -- 绘制才填回绝对值), 而 provider 恰在那一刻被查询: 旧代码 kb_y=0 时跳过按钮栏
+    -- 筛选和键盘钳制 → bottom 用 fallback 多算一个 off → 字条下移压住 vterm 的
+    -- Esc/⇄/⌨ 按钮栏 = 用户报「反复切中英字条和特殊功能键重叠」。键盘高度在
+    -- addKeys 后始终有效, 用「屏高-键盘高」推算顶沿, 不依赖要等绘制的 dimen.y。
+    local kb_h = kb and kb.dimen and kb.dimen.h
+    local kb_y = (kb and kb.dimen and kb.dimen.y and kb.dimen.y > 0)
+        and kb.dimen.y
+        or ((kb_h and kb_h > 0) and (Screen:getHeight() - kb_h) or nil)
     if type(vg) == "table" then
         local idx
         for i = 1, #vg do
@@ -297,9 +314,8 @@ function VTermView:_vtImeBandBottom()
             end
         end
     end
-    -- ⚠ Lua 里 0 是真值: 键盘重建/收起瞬间 kb.dimen.y=0, 若直接 `bottom>kb_y` 会把
-    -- bottom 钳成 0 → 字条 y=0-bar_h=-27 画到屏幕外(日志 region 0 -27 540 27,
-    -- 用户报「vim 里没字条/连细线都没有」的根因)。只有 kb_y 是有效正值才钳。
+    -- kb_y 已在上面用键盘高度兜底(重建瞬间 dimen.y=0 也有效正值), 这里正常钳制即可。
+    -- 早先用裸 kb.dimen.y=0 直接钳会把 bottom 钳成 0 → 字条画到屏外; 现在不会。
     if kb_y and kb_y > 0 and bottom > kb_y then bottom = kb_y end
     return bottom
 end
@@ -315,6 +331,7 @@ end
 -- 里问过 getFontSize() 对齐, 无需再问高度。
 -- 还没拿到绝对坐标 / EN 直通布局返回 nil。
 function VTermView:_vtImeBandRect()
+    if not self:_vtIsLiveImeView() then return nil end
     if not self.dimen or not self.dimen.x then return nil end
     -- ⚠ 真机(219)「进终端前是中文键盘→字条过高遮光标」决定性根因: 全屏 dialog
     -- 初次创建时 view 尚未定位, dimen.y=0(正常 89)。此时 _vtImeBandBottom 按
@@ -338,6 +355,8 @@ function VTermView:_vtImeBandRect()
 end
 
 function VTermView:_vt_mountImebarWidget()
+    -- 死 view 的重试定时器不得抢占活 view 的全局 anchor(imebar 是单槽)
+    if not self:_vtIsLiveImeView() then return end
     if not self._vt_imebar_want then return end
     local api = package.loaded["imebar_api"]
     if not api then self._vt_imebar_want = nil; return end
@@ -383,6 +402,8 @@ end
 
 -- 注销(换布局到 EN / 收起终端时): 交还引擎原生路径。
 function VTermView:_vt_releaseImebar()
+    -- 死 view 的 _syncImeWrapper(en 分支)不得注销活 view 刚注册的 anchor
+    if not self:_vtIsLiveImeView() then return end
     self._vt_imebar_want = nil
     if not self._vt_imebar_active then return end
     local api = package.loaded["imebar_api"]

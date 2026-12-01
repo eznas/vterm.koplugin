@@ -98,7 +98,7 @@ local _ = function(s)
     if _isZhUi() then return gettext(s) end
     return EN_STRS[s] or s
 end
-local VTERM_VERSION = "v1.5.7" -- "关于"弹窗展示
+local VTERM_VERSION = "v1.5.10" -- "关于"弹窗展示
 local ffi = require("ffi")
 
 local VTermPlugin = WidgetContainer:extend{
@@ -2446,6 +2446,25 @@ function VTermPlugin:_runImebarAnchorSuite()
         end)
     end)
 
+    -- A2d 切布局瞬间 kb.dimen.y=0 (addKeys 重建未绘制) 时矩形不得下移压住
+    -- vterm 的 Esc/⇄ 按钮栏。临时把 dimen.y 置 0 模拟该瞬间: 旧代码此时跳过按钮栏
+    -- 扫描+键盘钳制, bottom 用 fallback 多算一个 off(真机 +22px)压进功能键行;
+    -- 修后用「屏高-键盘高」兜底, bottom 必须与正常态完全一致。
+    check("A2d 切换瞬间 dimen.y=0 → bottom 不变(不压功能键)", function()
+        local v = self.view
+        local kb = assert(v.keyboard, "无键盘")
+        local d = assert(kb.dimen, "无键盘 dimen")
+        local normal = v:_vtImeBandBottom()
+        local real_y = d.y
+        d.y = 0 -- 模拟 setKeyboardLayout→addKeys 重建后未绘制
+        local ok, bottom = pcall(function() return v:_vtImeBandBottom() end)
+        d.y = real_y
+        assert(ok, "_vtImeBandBottom 崩: " .. tostring(bottom))
+        assert(bottom == normal,
+            ("dimen.y=0 时 bottom=%s ≠ 正常 %s(下移 %s px 会压功能键)")
+            :format(tostring(bottom), tostring(normal), tostring((bottom or 0) - (normal or 0))))
+        return ("bottom=%s"):format(tostring(bottom))
+    end)
 
     -- A3 切 en: 注销锚点, 条带关闭, 引擎门控交还
     at(0.5, function() self.view.keyboard:setKeyboardLayout("en") end)
